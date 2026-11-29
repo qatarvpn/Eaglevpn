@@ -20,7 +20,7 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -172,13 +172,12 @@ jobs:
           # How many candidates per protocol are tested for real.
           # Only TARGET_PER_PROTOCOL are finally kept, so we test more
           # than needed to compensate for dead servers.
-          MAX_CANDIDATES = 600
+          MAX_CANDIDATES = 400
 
-          # Only VLESS servers are collected, and only those using the WebSocket
-          # transport (see vless_is_ws). To bring other protocols back, add their
-          # names here and in the PROTOCOLS tuple of the next step
-          # ("ss", "hysteria2" and "trojan" are still handled by the code).
-          PROTOCOLS = ("vless",)
+          # All four protocols are collected: VLESS (WebSocket only, see
+          # vless_is_ws), Trojan (TCP only, SNI rewritten), Shadowsocks and
+          # Hysteria2. Keep this tuple identical to PROTOCOLS in the next step.
+          PROTOCOLS = ("vless", "trojan", "ss", "hysteria2")
 
           # Trojan servers are kept ONLY if they use plain TCP transport,
           # and their SNI is replaced with this value.
@@ -451,10 +450,9 @@ jobs:
           OUTPUT = "services.json"
           SING_BOX = "/usr/local/bin/sing-box"
 
-          # VLESS (WebSocket) is the only protocol now, so the target is raised
-          # from 20 to 80 to keep roughly the same number of servers in total.
-          TARGET_PER_PROTOCOL = 80
-          PROTOCOLS = ("vless",)
+          # Up to 30 working servers per protocol (120 in total at most).
+          TARGET_PER_PROTOCOL = 30
+          PROTOCOLS = ("vless", "trojan", "ss", "hysteria2")
 
           WORKERS = 40
           BASE_PORT = 20000
