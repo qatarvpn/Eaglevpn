@@ -20,7 +20,7 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -131,198 +131,6 @@ jobs:
               raise SystemExit("No country subscription files found.")
           PY
 
-      - name: Download extra sources
-        if: steps.interval.outputs.should_run == 'true'
-        shell: bash
-        run: |
-          pip install --quiet pyyaml || true
-          python - <<'PY'
-          import base64
-          import json
-          import os
-          import re
-          import urllib.request
-          from urllib.parse import quote, urlencode
-
-          try:
-              import yaml
-          except Exception:
-              yaml = None
-
-          OUT_DIR = "/tmp/vpn_sources"
-
-          # Extra sources. Every one is optional: if it fails, the others still work.
-          SOURCES = [
-              "https://parsabrg.github.io/free_sub/sub.txt",
-              "https://parsabrg.github.io/free_sub/sub.b64",
-              "https://raw.githubusercontent.com/awesome-vpn/awesome-vpn/master/all",
-              "https://raw.githubusercontent.com/awesome-vpn/awesome-vpn/master/sing-box.json",
-              "https://raw.githubusercontent.com/awesome-vpn/awesome-vpn/master/clash.yaml",
-              "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/vless.txt",
-              "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/trojan.txt",
-              "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/ss.txt",
-          ]
-
-          SCHEMES = ("ss://", "hysteria2://", "hy2://", "trojan://", "vless://")
-
-
-          def fetch(url):
-              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-              with urllib.request.urlopen(req, timeout=60) as r:
-                  return r.read().decode("utf-8", errors="ignore")
-
-
-          def b64_lines(text):
-              compact = re.sub(r"\s+", "", text)
-              compact += "=" * (-len(compact) % 4)
-              for dec in (base64.b64decode, base64.urlsafe_b64decode):
-                  try:
-                      out = dec(compact).decode("utf-8", errors="ignore")
-                      lines = [l.strip() for l in out.splitlines() if l.strip()]
-                      if lines:
-                          return lines
-                  except Exception:
-                      pass
-              return []
-
-
-          def uri_lines(text):
-              lines = [l.strip() for l in text.splitlines() if l.strip()]
-              if any(l.lower().startswith(SCHEMES) for l in lines):
-                  return lines
-              return b64_lines(text)
-
-
-          def make_uri(kind, server, port, secret, tls, sni, insecure, net, path, host,
-                       flow=None, pbk=None, sid=None, fp=None, name=""):
-              if not server or not port or not secret:
-                  return None
-              q = {}
-              if kind == "vless":
-                  q["encryption"] = "none"
-                  if flow:
-                      q["flow"] = flow
-              if pbk:
-                  q["security"] = "reality"
-                  q["pbk"] = pbk
-                  if sid:
-                      q["sid"] = sid
-              elif tls:
-                  q["security"] = "tls"
-              else:
-                  q["security"] = "none"
-              if sni:
-                  q["sni"] = sni
-              if fp:
-                  q["fp"] = fp
-              if insecure:
-                  q["allowInsecure"] = "1"
-              q["type"] = net or "tcp"
-              if path:
-                  q["path"] = path
-              if host:
-                  q["host"] = host
-              hostpart = f"[{server}]" if ":" in str(server) else str(server)
-              return (f"{kind}://{quote(str(secret), safe='')}@{hostpart}:{port}?"
-                      f"{urlencode(q)}#{quote(str(name or ''), safe='')}")
-
-
-          def from_singbox(text):
-              data = json.loads(text)
-              out = []
-              for o in data.get("outbounds", []):
-                  kind = o.get("type")
-                  if kind not in ("vless", "trojan"):
-                      continue
-                  tls = o.get("tls") or {}
-                  rea = tls.get("reality") or {}
-                  tr = o.get("transport") or {}
-                  hdr = tr.get("headers") or {}
-                  host = hdr.get("Host") or hdr.get("host")
-                  if isinstance(host, list):
-                      host = host[0] if host else None
-                  u = make_uri(
-                      kind, o.get("server"), o.get("server_port"),
-                      o.get("uuid") if kind == "vless" else o.get("password"),
-                      tls.get("enabled"), tls.get("server_name"), tls.get("insecure"),
-                      tr.get("type") or "tcp", tr.get("path"), host,
-                      flow=o.get("flow"),
-                      pbk=rea.get("public_key") if rea.get("enabled") else None,
-                      sid=rea.get("short_id"),
-                      fp=(tls.get("utls") or {}).get("fingerprint"),
-                      name=o.get("tag", ""),
-                  )
-                  if u:
-                      out.append(u)
-              return out
-
-
-          def from_clash(text):
-              if yaml is None:
-                  print("PyYAML not available, clash.yaml skipped")
-                  return []
-              data = yaml.safe_load(text) or {}
-              out = []
-              for p in data.get("proxies", []) or []:
-                  kind = p.get("type")
-                  if kind not in ("vless", "trojan"):
-                      continue
-                  net = p.get("network") or "tcp"
-                  ws = p.get("ws-opts") or {}
-                  hdr = ws.get("headers") or {}
-                  rea = p.get("reality-opts") or {}
-                  u = make_uri(
-                      kind, p.get("server"), p.get("port"),
-                      p.get("uuid") if kind == "vless" else p.get("password"),
-                      p.get("tls") or kind == "trojan",
-                      p.get("servername") or p.get("sni"),
-                      p.get("skip-cert-verify"), net, ws.get("path"),
-                      hdr.get("Host") or hdr.get("host"),
-                      flow=p.get("flow"),
-                      pbk=rea.get("public-key"), sid=rea.get("short-id"),
-                      fp=p.get("client-fingerprint"), name=p.get("name", ""),
-                  )
-                  if u:
-                      out.append(u)
-              return out
-
-
-          os.makedirs(OUT_DIR, exist_ok=True)
-          seen_urls = set()
-          saved = 0
-          total = 0
-
-          for url in SOURCES:
-              if url in seen_urls:
-                  continue
-              seen_urls.add(url)
-              try:
-                  text = fetch(url)
-                  low = url.lower()
-                  if low.endswith(".json"):
-                      lines = from_singbox(text)
-                  elif low.endswith((".yaml", ".yml")):
-                      lines = from_clash(text)
-                  else:
-                      lines = uri_lines(text)
-                      if not lines and text.lstrip().startswith("{"):
-                          lines = from_singbox(text)
-              except Exception as e:
-                  print(f"SKIP {url}: {type(e).__name__}: {e}")
-                  continue
-
-              lines = [l for l in lines if l.lower().startswith(SCHEMES)]
-              print(f"{url}: {len(lines)} links")
-              if not lines:
-                  continue
-              saved += 1
-              total += len(lines)
-              with open(os.path.join(OUT_DIR, f"extra-{saved}.txt"), "w", encoding="utf-8") as f:
-                  f.write("\n".join(lines) + "\n")
-
-          print(f"Extra sources: {saved} usable, {total} links.")
-          PY
-
       - name: Install sing-box (real proxy client used for testing)
         if: steps.interval.outputs.should_run == 'true'
         shell: bash
@@ -356,7 +164,7 @@ jobs:
           import os
           import random
           import re
-          from urllib.parse import urlsplit, parse_qsl, urlencode, unquote
+          from urllib.parse import urlsplit, parse_qsl, urlencode
 
           SOURCE_DIR = "/tmp/vpn_sources"
           OUTPUT = "/tmp/candidates.json"
@@ -364,12 +172,13 @@ jobs:
           # How many candidates per protocol are tested for real.
           # Only TARGET_PER_PROTOCOL are finally kept, so we test more
           # than needed to compensate for dead servers.
-          MAX_CANDIDATES = 400
+          MAX_CANDIDATES = 600
 
-          # All four protocols are collected: VLESS (WebSocket only, see
-          # vless_is_ws), Trojan (TCP only, SNI rewritten), Shadowsocks and
-          # Hysteria2. Keep this tuple identical to PROTOCOLS in the next step.
-          PROTOCOLS = ("vless", "trojan", "ss", "hysteria2")
+          # Only VLESS servers are collected, and only those using the WebSocket
+          # transport (see vless_is_ws). To bring other protocols back, add their
+          # names here and in the PROTOCOLS tuple of the next step
+          # ("ss", "hysteria2" and "trojan" are still handled by the code).
+          PROTOCOLS = ("vless",)
 
           # Trojan servers are kept ONLY if they use plain TCP transport,
           # and their SNI is replaced with this value.
@@ -517,20 +326,6 @@ jobs:
 
               return (q.get("type") or "").strip().lower() in ("ws", "websocket")
 
-          def guess_country(uri):
-              """Country code from the link's name (flag emoji or 2-letter code), else 'xx'."""
-              try:
-                  frag = unquote(uri.split("#", 1)[1]) if "#" in uri else ""
-              except Exception:
-                  return "xx"
-              flags = [c for c in frag if 0x1F1E6 <= ord(c) <= 0x1F1FF]
-              if len(flags) >= 2:
-                  return "".join(chr(ord(c) - 0x1F1E6 + 97) for c in flags[:2])
-              m = re.search(r"(?<![A-Za-z])([A-Z]{2})(?![A-Za-z])", frag)
-              if m:
-                  return m.group(1).lower()
-              return "xx"
-
           def rewrite_trojan(uri):
               """Force TCP transport and set SNI to TROJAN_SNI."""
               base, hash_sep, frag = uri.partition("#")
@@ -609,12 +404,10 @@ jobs:
                   if protocol == "trojan":
                       uri = rewrite_trojan(uri)
 
-                  item_country = guess_country(uri) if country.startswith("extra-") else country
-
                   pools[protocol].append({
                       "protocol": protocol,
                       "config": uri,
-                      "countryCode": item_country,
+                      "countryCode": country,
                       "host": host,
                   })
 
@@ -658,14 +451,14 @@ jobs:
           OUTPUT = "services.json"
           SING_BOX = "/usr/local/bin/sing-box"
 
-          # 30 working servers for each protocol: VLESS (WebSocket), Trojan (TCP),
-          # Shadowsocks and Hysteria2 (120 in total at most).
-          TARGET_PER_PROTOCOL = 30
-          PROTOCOLS = ("vless", "trojan", "ss", "hysteria2")
+          # VLESS (WebSocket) is the only protocol now, so the target is raised
+          # from 20 to 80 to keep roughly the same number of servers in total.
+          TARGET_PER_PROTOCOL = 80
+          PROTOCOLS = ("vless",)
 
-          WORKERS = 32
+          WORKERS = 40
           BASE_PORT = 20000
-          CURL_TIMEOUT = 15
+          CURL_TIMEOUT = 10
 
           # A server is "working" only if real traffic passes through it:
           #  1) HTTPS request through the proxy returns 204 on two
@@ -1028,7 +821,7 @@ jobs:
               try:
                   ready = False
 
-                  for _ in range(100):
+                  for _ in range(40):
                       if proc.poll() is not None:
                           return None, "bad-config"
 
@@ -1042,41 +835,27 @@ jobs:
                   if not ready:
                       return None, "core-not-ready"
 
-                  # Real traffic must pass through the server. One of the two
-                  # test endpoints answering 204 is enough (free servers are
-                  # slow/flaky); the second endpoint is tried if the first fails.
                   times = []
-                  last_reason = "no-traffic"
 
                   for url in GENERATE_204_URLS:
-                      for _attempt in range(1):
-                          out = curl(url, port, "%{http_code} %{time_total}")
+                      out = curl(url, port, "%{http_code} %{time_total}")
 
-                          if not out:
-                              last_reason = "no-traffic"
-                              continue
+                      if not out:
+                          return None, "no-traffic"
 
-                          code, _, t = out.partition(" ")
+                      code, _, t = out.partition(" ")
 
-                          if code != "204":
-                              last_reason = f"http-{code}"
-                              continue
+                      if code != "204":
+                          return None, f"http-{code}"
 
-                          times.append(float(t))
-                          break
+                      times.append(float(t))
 
-                      if times:
-                          break
-
-                  if not times:
-                      return None, last_reason
-
-                  # The route's final outbound is the proxy, so the 204 above
-                  # already went through it. The IP check is an extra guard:
-                  # only reject when it proves traffic was NOT proxied.
                   ip = get_ip(port)
 
-                  if ip and DIRECT_IP and ip == DIRECT_IP:
+                  if not ip:
+                      return None, "no-ip-echo"
+
+                  if DIRECT_IP and ip == DIRECT_IP:
                       return None, "traffic-not-proxied"
 
                   return round(sum(times) / len(times) * 1000), "ok"
@@ -1157,36 +936,10 @@ jobs:
                   seen_hosts.add(item["host"])
                   selected[p].append(item)
 
-          # Servers from the extra sources often carry no country: look it up
-          # (only for the selected ones). Falls back to "xx" if the lookup fails.
-          def resolve_unknown_countries(items):
-              unknown = [i for i in items if i["countryCode"] in ("xx", "")]
-              for start in range(0, len(unknown), 100):
-                  chunk = unknown[start:start + 100]
-                  try:
-                      import urllib.request
-                      body = json.dumps([
-                          {"query": i["host"], "fields": "countryCode,query"} for i in chunk
-                      ]).encode()
-                      req = urllib.request.Request(
-                          "http://ip-api.com/batch", data=body,
-                          headers={"Content-Type": "application/json"},
-                      )
-                      with urllib.request.urlopen(req, timeout=30) as r:
-                          answers = json.loads(r.read().decode())
-                      for i, a in zip(chunk, answers):
-                          cc = (a.get("countryCode") or "").lower()
-                          if cc:
-                              i["countryCode"] = cc
-                  except Exception as e:
-                      print(f"Country lookup failed: {e}")
-
-          resolve_unknown_countries([i for p in PROTOCOLS for i in selected[p]])
-
           result = []
-          counters = {}
 
           for p in PROTOCOLS:
+              counters = {}
 
               for item in selected[p]:
                   country = item["countryCode"].lower()
