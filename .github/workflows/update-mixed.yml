@@ -20,7 +20,7 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -364,7 +364,7 @@ jobs:
           # How many candidates per protocol are tested for real.
           # Only TARGET_PER_PROTOCOL are finally kept, so we test more
           # than needed to compensate for dead servers.
-          MAX_CANDIDATES = 500
+          MAX_CANDIDATES = 400
 
           # All four protocols are collected: VLESS (WebSocket only, see
           # vless_is_ws), Trojan (TCP only, SNI rewritten), Shadowsocks and
@@ -663,9 +663,9 @@ jobs:
           TARGET_PER_PROTOCOL = 30
           PROTOCOLS = ("vless", "trojan", "ss", "hysteria2")
 
-          WORKERS = 40
+          WORKERS = 32
           BASE_PORT = 20000
-          CURL_TIMEOUT = 10
+          CURL_TIMEOUT = 15
 
           # A server is "working" only if real traffic passes through it:
           #  1) HTTPS request through the proxy returns 204 on two
@@ -1028,7 +1028,7 @@ jobs:
               try:
                   ready = False
 
-                  for _ in range(40):
+                  for _ in range(100):
                       if proc.poll() is not None:
                           return None, "bad-config"
 
@@ -1042,27 +1042,41 @@ jobs:
                   if not ready:
                       return None, "core-not-ready"
 
+                  # Real traffic must pass through the server. One of the two
+                  # test endpoints answering 204 is enough (free servers are
+                  # slow/flaky); the second endpoint is tried if the first fails.
                   times = []
+                  last_reason = "no-traffic"
 
                   for url in GENERATE_204_URLS:
-                      out = curl(url, port, "%{http_code} %{time_total}")
+                      for _attempt in range(1):
+                          out = curl(url, port, "%{http_code} %{time_total}")
 
-                      if not out:
-                          return None, "no-traffic"
+                          if not out:
+                              last_reason = "no-traffic"
+                              continue
 
-                      code, _, t = out.partition(" ")
+                          code, _, t = out.partition(" ")
 
-                      if code != "204":
-                          return None, f"http-{code}"
+                          if code != "204":
+                              last_reason = f"http-{code}"
+                              continue
 
-                      times.append(float(t))
+                          times.append(float(t))
+                          break
 
+                      if times:
+                          break
+
+                  if not times:
+                      return None, last_reason
+
+                  # The route's final outbound is the proxy, so the 204 above
+                  # already went through it. The IP check is an extra guard:
+                  # only reject when it proves traffic was NOT proxied.
                   ip = get_ip(port)
 
-                  if not ip:
-                      return None, "no-ip-echo"
-
-                  if DIRECT_IP and ip == DIRECT_IP:
+                  if ip and DIRECT_IP and ip == DIRECT_IP:
                       return None, "traffic-not-proxied"
 
                   return round(sum(times) / len(times) * 1000), "ok"
