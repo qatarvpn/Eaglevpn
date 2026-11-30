@@ -76,6 +76,7 @@ jobs:
         run: |
           set -e
           mkdir -p /tmp/vpn_sources
+          pip install --quiet pyyaml || true
           python - <<'PY'
           import base64
           import json
@@ -87,10 +88,12 @@ jobs:
           OUT_DIR = "/tmp/vpn_sources"
           SCHEMES = ("ss://", "hysteria2://", "hy2://", "trojan://", "vless://")
 
-          # (url, kind) - "txt" = list of links (plain or Base64), "singbox" = sing-box JSON
+          # (url, kind) - "txt" = list of links (plain or Base64),
+          # "singbox" = sing-box JSON, "clash" = Clash YAML
           SOURCES = [
-              ("https://radarhub.top/v2ray.txt", "txt"),
-              ("https://radarhub.top/sing-box.json", "singbox"),
+              ("https://raw.githubusercontent.com/TelegaVPN/free-vpn-keys/main/sub/singbox/all.json", "singbox"),
+              ("https://raw.githubusercontent.com/TelegaVPN/free-vpn-keys/main/sub/base64/all.txt", "txt"),
+              ("https://raw.githubusercontent.com/TelegaVPN/free-vpn-keys/main/sub/clash/all.yaml", "clash"),
           ]
 
 
@@ -209,13 +212,98 @@ jobs:
               return out
 
 
+          def from_clash(text):
+              try:
+                  import yaml
+              except Exception:
+                  print("PyYAML not available, Clash source skipped")
+                  return []
+              data = yaml.safe_load(text) or {}
+              out = []
+              for p in data.get("proxies", []) or []:
+                  if not isinstance(p, dict):
+                      continue
+                  kind = p.get("type")
+                  server, port = p.get("server"), p.get("port")
+                  if not server or not port:
+                      continue
+                  name = quote(str(p.get("name", "")), safe="")
+                  sni = p.get("servername") or p.get("sni")
+
+                  if kind in ("vless", "trojan"):
+                      secret = p.get("uuid") if kind == "vless" else p.get("password")
+                      if not secret:
+                          continue
+                      net = p.get("network") or "tcp"
+                      ws = p.get("ws-opts") or {}
+                      hdr = ws.get("headers") or {}
+                      rea = p.get("reality-opts") or {}
+                      q = {}
+                      if kind == "vless":
+                          q["encryption"] = "none"
+                          if p.get("flow"):
+                              q["flow"] = p["flow"]
+                      if rea.get("public-key"):
+                          q["security"] = "reality"
+                          q["pbk"] = rea["public-key"]
+                          if rea.get("short-id"):
+                              q["sid"] = rea["short-id"]
+                      elif p.get("tls") or kind == "trojan":
+                          q["security"] = "tls"
+                      else:
+                          q["security"] = "none"
+                      if sni:
+                          q["sni"] = sni
+                      if p.get("client-fingerprint"):
+                          q["fp"] = p["client-fingerprint"]
+                      if p.get("skip-cert-verify"):
+                          q["allowInsecure"] = "1"
+                      if p.get("alpn"):
+                          q["alpn"] = ",".join(p["alpn"])
+                      q["type"] = net
+                      if ws.get("path"):
+                          q["path"] = ws["path"]
+                      h = hdr.get("Host") or hdr.get("host")
+                      if h:
+                          q["host"] = h
+                      if (p.get("grpc-opts") or {}).get("grpc-service-name"):
+                          q["serviceName"] = p["grpc-opts"]["grpc-service-name"]
+                      out.append(f"{kind}://{quote(str(secret), safe='')}@{hostport(server, port)}?{urlencode(q)}#{name}")
+
+                  elif kind in ("hysteria2", "hysteria"):
+                      if kind != "hysteria2" or not p.get("password"):
+                          continue
+                      q = {}
+                      if sni:
+                          q["sni"] = sni
+                      if p.get("skip-cert-verify"):
+                          q["insecure"] = "1"
+                      if p.get("obfs") == "salamander":
+                          q["obfs"] = "salamander"
+                          q["obfs-password"] = p.get("obfs-password", "")
+                      out.append(f"hysteria2://{quote(str(p['password']), safe='')}@{hostport(server, port)}?{urlencode(q)}#{name}")
+
+                  elif kind == "ss":
+                      method, pw = p.get("cipher"), p.get("password")
+                      if not method or not pw or p.get("plugin"):
+                          continue
+                      cred = base64.urlsafe_b64encode(f"{method}:{pw}".encode()).decode().rstrip("=")
+                      out.append(f"ss://{cred}@{hostport(server, port)}#{name}")
+              return out
+
+
           os.makedirs(OUT_DIR, exist_ok=True)
           saved = 0
 
           for url, kind in SOURCES:
               try:
                   text = fetch(url)
-                  lines = from_singbox(text) if kind == "singbox" else uri_lines(text)
+                  if kind == "singbox":
+                      lines = from_singbox(text)
+                  elif kind == "clash":
+                      lines = from_clash(text)
+                  else:
+                      lines = uri_lines(text)
                   if not lines and text.lstrip().startswith("{"):
                       lines = from_singbox(text)
               except Exception as e:
