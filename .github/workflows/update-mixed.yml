@@ -70,66 +70,36 @@ jobs:
               output.write(f"should_run={'true' if run_update else 'false'}\n")
           PY
 
-      - name: Download country subscriptions
+      - name: Download subscriptions
         if: steps.interval.outputs.should_run == 'true'
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
 
           mkdir -p /tmp/vpn_sources
 
-          echo "Fetching country files..."
+          echo "Fetching subscriptions..."
 
-          curl -fsSL \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/Au1rxx/free-vpn-subscriptions/contents/output/by-country" \
-            -o /tmp/files.json
+          # Plain-text list and its Base64 twin. Both are tried; a failing
+          # one is skipped as long as the other works.
+          n=0
+          for url in \
+            "https://parsabrg.github.io/free_sub/sub.txt" \
+            "https://parsabrg.github.io/free_sub/sub.b64"
+          do
+            n=$((n+1))
+            if curl -fsSL --retry 3 --max-time 90 "$url" -o "/tmp/vpn_sources/extra-$n.txt"; then
+              echo "OK   $url ($(wc -c < /tmp/vpn_sources/extra-$n.txt) bytes)"
+            else
+              echo "SKIP $url"
+              rm -f "/tmp/vpn_sources/extra-$n.txt"
+            fi
+          done
 
-          python - <<'PY'
-          import json
-          import os
-          import urllib.request
-
-          API_FILE = "/tmp/files.json"
-          OUT_DIR = "/tmp/vpn_sources"
-
-          with open(API_FILE, "r", encoding="utf-8") as f:
-              files = json.load(f)
-
-          downloaded = 0
-
-          for item in files:
-              filename = item.get("name", "")
-
-              if not filename.startswith("v2ray-base64-"):
-                  continue
-
-              if not filename.endswith(".txt"):
-                  continue
-
-              country = filename[len("v2ray-base64-"):-len(".txt")].lower()
-
-              if not country:
-                  continue
-
-              url = item.get("download_url")
-
-              if not url:
-                  continue
-
-              output = os.path.join(OUT_DIR, f"{country}.txt")
-
-              print(f"Downloading: {filename}")
-              urllib.request.urlretrieve(url, output)
-              downloaded += 1
-
-          print(f"Downloaded {downloaded} country files.")
-
-          if downloaded == 0:
-              raise SystemExit("No country subscription files found.")
-          PY
+          if ! ls /tmp/vpn_sources/*.txt >/dev/null 2>&1; then
+            echo "No subscription could be downloaded."
+            exit 1
+          fi
 
       - name: Install sing-box (real proxy client used for testing)
         if: steps.interval.outputs.should_run == 'true'
@@ -164,7 +134,7 @@ jobs:
           import os
           import random
           import re
-          from urllib.parse import urlsplit, parse_qsl, urlencode
+          from urllib.parse import urlsplit, parse_qsl, urlencode, unquote
 
           SOURCE_DIR = "/tmp/vpn_sources"
           OUTPUT = "/tmp/candidates.json"
@@ -325,6 +295,20 @@ jobs:
 
               return (q.get("type") or "").strip().lower() in ("ws", "websocket")
 
+          def guess_country(uri):
+              """Country code from the link's name (flag emoji or 2-letter code), else 'xx'."""
+              try:
+                  frag = unquote(uri.split("#", 1)[1]) if "#" in uri else ""
+              except Exception:
+                  return "xx"
+              flags = [c for c in frag if 0x1F1E6 <= ord(c) <= 0x1F1FF]
+              if len(flags) >= 2:
+                  return "".join(chr(ord(c) - 0x1F1E6 + 97) for c in flags[:2])
+              m = re.search(r"(?<![A-Za-z])([A-Z]{2})(?![A-Za-z])", frag)
+              if m:
+                  return m.group(1).lower()
+              return "xx"
+
           def rewrite_trojan(uri):
               """Force TCP transport and set SNI to TROJAN_SNI."""
               base, hash_sep, frag = uri.partition("#")
@@ -403,10 +387,12 @@ jobs:
                   if protocol == "trojan":
                       uri = rewrite_trojan(uri)
 
+                  item_country = guess_country(uri)
+
                   pools[protocol].append({
                       "protocol": protocol,
                       "config": uri,
-                      "countryCode": country,
+                      "countryCode": item_country,
                       "host": host,
                   })
 
@@ -934,10 +920,36 @@ jobs:
                   seen_hosts.add(item["host"])
                   selected[p].append(item)
 
+          # Servers from the extra sources often carry no country: look it up
+          # (only for the selected ones). Falls back to "xx" if the lookup fails.
+          def resolve_unknown_countries(items):
+              unknown = [i for i in items if i["countryCode"] in ("xx", "")]
+              for start in range(0, len(unknown), 100):
+                  chunk = unknown[start:start + 100]
+                  try:
+                      import urllib.request
+                      body = json.dumps([
+                          {"query": i["host"], "fields": "countryCode,query"} for i in chunk
+                      ]).encode()
+                      req = urllib.request.Request(
+                          "http://ip-api.com/batch", data=body,
+                          headers={"Content-Type": "application/json"},
+                      )
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          answers = json.loads(r.read().decode())
+                      for i, a in zip(chunk, answers):
+                          cc = (a.get("countryCode") or "").lower()
+                          if cc:
+                              i["countryCode"] = cc
+                  except Exception as e:
+                      print(f"Country lookup failed: {e}")
+
+          resolve_unknown_countries([i for p in PROTOCOLS for i in selected[p]])
+
           result = []
+          counters = {}
 
           for p in PROTOCOLS:
-              counters = {}
 
               for item in selected[p]:
                   country = item["countryCode"].lower()
