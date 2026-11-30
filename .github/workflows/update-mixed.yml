@@ -400,12 +400,17 @@ jobs:
                   seen_configs[protocol].add(uri)
 
                   # Trojan: change SNI (and make sure transport is tcp).
+                  original_uri = uri
+
                   if protocol == "trojan":
                       uri = rewrite_trojan(uri)
 
                   pools[protocol].append({
                       "protocol": protocol,
                       "config": uri,
+                      # Trojan only: the untouched link (original SNI). The server
+                      # is tested with this one; "config" above is what is saved.
+                      "original_config": original_uri if protocol == "trojan" else None,
                       "countryCode": country,
                       "host": host,
                   })
@@ -795,16 +800,25 @@ jobs:
               idx, item = args
               result = (None, "error")
 
-              for attempt in range(TEST_ATTEMPTS):
-                  result = test_once(idx, item, attempt)
+              # Trojan: the server is TESTED with the link exactly as it came
+              # (original SNI). If it works, services.json gets the same link
+              # with the SNI changed to link.snapchat.com (item["config"]).
+              variants = [item.get("original_config") or item["config"]]
 
-                  if result[1] == "ok" or result[1] in NO_RETRY:
+              for vi, config in enumerate(variants):
+                  for attempt in range(TEST_ATTEMPTS):
+                      result = test_once(idx, item, f"{vi}_{attempt}", config)
+
+                      if result[1] == "ok" or result[1] in NO_RETRY:
+                          break
+
+                      if time.time() - started > RETRY_BUDGET:
+                          break
+
+                      time.sleep(RETRY_PAUSE)
+
+                  if result[1] == "ok":
                       break
-
-                  if time.time() - started > RETRY_BUDGET:
-                      break
-
-                  time.sleep(RETRY_PAUSE)
 
               if result[1] != "ok":
                   samples = fail_samples.setdefault(item["protocol"], [])
@@ -813,11 +827,11 @@ jobs:
 
               return result[0], result[1]
 
-          def test_once(idx, item, attempt=0):
+          def test_once(idx, item, attempt, config):
               port = BASE_PORT + idx
 
               try:
-                  outbound = BUILDERS[item["protocol"]](item["config"])
+                  outbound = BUILDERS[item["protocol"]](config)
               except Exception as e:
                   return None, "unsupported"
 
@@ -945,6 +959,8 @@ jobs:
           for p in PROTOCOLS:
               print(f"{p:10s} working={len(working[p])}  details={stats[p]}")
           print("==============================")
+
+          print("trojan: tested with the original SNI, saved with SNI = link.snapchat.com")
 
           # A few examples of why servers failed (host, reason, last sing-box error).
           for p in PROTOCOLS:
