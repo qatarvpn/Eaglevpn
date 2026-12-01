@@ -169,18 +169,30 @@ jobs:
           SOURCE_DIR = "/tmp/vpn_sources"
           OUTPUT = "/tmp/candidates.json"
 
-          # How many candidates per protocol are tested for real.
-          # Only TARGET_PER_PROTOCOL are finally kept, so we test more
+          # How many candidates PER TRANSPORT are tested for real.
+          # Only TARGET_PER_TRANSPORT are finally kept, so we test more
           # than needed to compensate for dead servers.
-          MAX_CANDIDATES = 400
+          MAX_PER_TRANSPORT = 250
 
-          # All four protocols are collected: VLESS (WebSocket only, see
-          # vless_is_ws), Trojan (TCP only, SNI rewritten), Shadowsocks and
-          # Hysteria2. Keep this tuple identical to PROTOCOLS in the next step.
+          # All four protocols are collected with every supported transport.
           PROTOCOLS = ("vless", "trojan", "ss", "hysteria2")
 
-          # Trojan servers are kept ONLY if they use plain TCP transport,
-          # and their SNI is replaced with this value.
+          # Transports shown in the app: TCP, WebSocket, gRPC, HTTP/H2,
+          # HTTPUpgrade, QUIC (Hysteria2). Keep identical to the next step.
+          TRANSPORTS = ("tcp", "ws", "grpc", "http", "httpupgrade", "quic")
+
+          TRANSPORT_ALIASES = {
+              "tcp": "tcp",
+              "ws": "ws",
+              "websocket": "ws",
+              "grpc": "grpc",
+              "http": "http",
+              "h2": "http",
+              "httpupgrade": "httpupgrade",
+          }
+
+          # Trojan servers with plain TCP transport get their SNI replaced
+          # with this value. Other transports are left untouched.
           TROJAN_SNI = "link.snapchat.com"
 
           def decode_subscription(text):
@@ -296,34 +308,31 @@ jobs:
 
               return None
 
-          def trojan_is_tcp(uri):
-              """True only for trojan configs using plain TCP + TLS."""
+          def get_transport(uri, protocol):
+              """Return the normalized transport name, or None if unsupported."""
+              if protocol == "hysteria2":
+                  return "quic"
+
+              if protocol == "ss":
+                  if "plugin=" in uri.lower():
+                      return None
+                  return "tcp"
+
               try:
                   query = uri.split("#", 1)[0].partition("?")[2]
                   q = {k.lower(): v for k, v in parse_qsl(query, keep_blank_values=True)}
               except Exception:
-                  return False
+                  return None
 
-              if (q.get("type") or "tcp").lower() != "tcp":
-                  return False
+              t = TRANSPORT_ALIASES.get((q.get("type") or "tcp").strip().lower())
 
-              if (q.get("headertype") or "none").lower() not in ("none", ""):
-                  return False
+              if t is None:
+                  return None
 
-              if (q.get("security") or "tls").lower() != "tls":
-                  return False
+              if t == "tcp" and (q.get("headertype") or "none").lower() not in ("none", ""):
+                  return None
 
-              return True
-
-          def vless_is_ws(uri):
-              """True only for VLESS links whose transport is WebSocket (type=ws)."""
-              try:
-                  query = uri.split("#", 1)[0].partition("?")[2]
-                  q = {k.lower(): v for k, v in parse_qsl(query, keep_blank_values=True)}
-              except Exception:
-                  return False
-
-              return (q.get("type") or "").strip().lower() in ("ws", "websocket")
+              return t
 
           def rewrite_trojan(uri):
               """Force TCP transport and set SNI to TROJAN_SNI."""
@@ -349,10 +358,9 @@ jobs:
 
               return main + "?" + urlencode(params) + (hash_sep + frag if hash_sep else "")
 
-          pools = {p: [] for p in PROTOCOLS}
-          seen_configs = {p: set() for p in PROTOCOLS}
-          skipped_trojan_non_tcp = 0
-          skipped_vless_non_ws = 0
+          pools = {t: [] for t in TRANSPORTS}
+          seen_configs = set()
+          skipped_unsupported = 0
 
           files = sorted(f for f in os.listdir(SOURCE_DIR) if f.endswith(".txt"))
           print(f"Found {len(files)} country files.")
@@ -379,17 +387,13 @@ jobs:
                   if protocol is None or protocol not in PROTOCOLS:
                       continue
 
-                  if uri in seen_configs[protocol]:
+                  if uri in seen_configs:
                       continue
 
-                  # Trojan: TCP only.
-                  if protocol == "trojan" and not trojan_is_tcp(uri):
-                      skipped_trojan_non_tcp += 1
-                      continue
+                  transport = get_transport(uri, protocol)
 
-                  # VLESS: WebSocket only.
-                  if protocol == "vless" and not vless_is_ws(uri):
-                      skipped_vless_non_ws += 1
+                  if transport is None:
+                      skipped_unsupported += 1
                       continue
 
                   host = get_server_host(uri)
@@ -397,34 +401,33 @@ jobs:
                   if not host:
                       continue
 
-                  seen_configs[protocol].add(uri)
+                  seen_configs.add(uri)
 
-                  # Trojan: change SNI (and make sure transport is tcp).
                   original_uri = uri
 
-                  if protocol == "trojan":
+                  # SNI is changed only for trojan over plain TCP.
+                  if protocol == "trojan" and transport == "tcp":
                       uri = rewrite_trojan(uri)
 
-                  pools[protocol].append({
+                  pools[transport].append({
                       "protocol": protocol,
+                      "transport": transport,
                       "config": uri,
-                      # Trojan only: the untouched link (original SNI). The server
-                      # is tested with this one; "config" above is what is saved.
-                      "original_config": original_uri if protocol == "trojan" else None,
+                      # Only set when the saved link differs from the tested link.
+                      "original_config": original_uri if uri != original_uri else None,
                       "countryCode": country,
                       "host": host,
                   })
 
-          print(f"Skipped non-TCP trojan configs: {skipped_trojan_non_tcp}")
-          print(f"Skipped non-WebSocket vless configs: {skipped_vless_non_ws}")
+          print(f"Skipped unsupported transports: {skipped_unsupported}")
 
           candidates = []
 
-          for protocol in PROTOCOLS:
-              items = pools[protocol]
+          for t in TRANSPORTS:
+              items = pools[t]
               random.shuffle(items)
-              print(f"{protocol:10s}: {len(items)} available, testing {min(len(items), MAX_CANDIDATES)}")
-              candidates.extend(items[:MAX_CANDIDATES])
+              print(f"{t:12s}: {len(items)} available, testing {min(len(items), MAX_PER_TRANSPORT)}")
+              candidates.extend(items[:MAX_PER_TRANSPORT])
 
           with open(OUTPUT, "w", encoding="utf-8") as f:
               json.dump(candidates, f, ensure_ascii=False)
@@ -455,9 +458,10 @@ jobs:
           OUTPUT = "services.json"
           SING_BOX = "/usr/local/bin/sing-box"
 
-          # Up to 30 working servers per protocol (120 in total at most).
-          TARGET_PER_PROTOCOL = 30
+          # Up to 30 working servers per transport (180 in total at most).
+          TARGET_PER_TRANSPORT = 30
           PROTOCOLS = ("vless", "trojan", "ss", "hysteria2")
+          TRANSPORTS = ("tcp", "ws", "grpc", "http", "httpupgrade", "quic")
 
           WORKERS = 40
 
@@ -599,7 +603,7 @@ jobs:
                       raise ValueError("tcp http header obfs unsupported")
                   return None
 
-              if t == "ws":
+              if t in ("ws", "websocket"):
                   tr = {"type": "ws", "path": path or "/"}
                   if host_header:
                       tr["headers"] = {"Host": host_header}
@@ -800,9 +804,8 @@ jobs:
               idx, item = args
               result = (None, "error")
 
-              # Trojan: the server is TESTED with the link exactly as it came
-              # (original SNI). If it works, services.json gets the same link
-              # with the SNI changed to link.snapchat.com (item["config"]).
+              # If the saved link was modified (trojan tcp SNI), the server is
+              # TESTED with the original link; the modified one is what is saved.
               variants = [item.get("original_config") or item["config"]]
 
               for vi, config in enumerate(variants):
@@ -943,24 +946,24 @@ jobs:
 
           print(f"Testing finished in {time.time() - started:.0f}s")
 
-          working = {p: [] for p in PROTOCOLS}
-          stats = {p: {} for p in PROTOCOLS}
+          working = {t: [] for t in TRANSPORTS}
+          stats = {t: {} for t in TRANSPORTS}
 
           for item, (latency, reason) in zip(candidates, results):
-              p = item["protocol"]
-              stats[p][reason] = stats[p].get(reason, 0) + 1
+              t = item["transport"]
+              stats[t][reason] = stats[t].get(reason, 0) + 1
 
               if reason == "ok":
                   item["latency"] = latency
-                  working[p].append(item)
+                  working[t].append(item)
 
           print("")
           print("==============================")
-          for p in PROTOCOLS:
-              print(f"{p:10s} working={len(working[p])}  details={stats[p]}")
+          for t in TRANSPORTS:
+              print(f"{t:12s} working={len(working[t])}  details={stats[t]}")
           print("==============================")
 
-          print("trojan: tested with the original SNI, saved with SNI = link.snapchat.com")
+          print("trojan tcp: tested with the original SNI, saved with SNI = link.snapchat.com")
 
           # A few examples of why servers failed (host, reason, last sing-box error).
           for p in PROTOCOLS:
@@ -972,42 +975,41 @@ jobs:
           # Selection: only WORKING servers, one host used once globally.
           # ------------------------------------------------------------
 
-          host_protocols = {}
+          host_transports = {}
 
-          for p in PROTOCOLS:
-              for item in working[p]:
-                  host_protocols.setdefault(item["host"], set()).add(p)
+          for t in TRANSPORTS:
+              for item in working[t]:
+                  host_transports.setdefault(item["host"], set()).add(t)
 
-          for p in PROTOCOLS:
-              working[p].sort(
+          for t in TRANSPORTS:
+              working[t].sort(
                   key=lambda i: (
-                      len(host_protocols[i["host"]]),
+                      len(host_transports[i["host"]]),
                       i["latency"],
                       i["host"],
                   )
               )
 
           seen_hosts = set()
-          selected = {p: [] for p in PROTOCOLS}
+          selected = {t: [] for t in TRANSPORTS}
 
-          # Scarcest protocol picks first so it is not starved.
-          for p in sorted(PROTOCOLS, key=lambda x: len(working[x])):
-              for item in working[p]:
-                  if len(selected[p]) >= TARGET_PER_PROTOCOL:
+          # Scarcest transport picks first so it is not starved.
+          for t in sorted(TRANSPORTS, key=lambda x: len(working[x])):
+              for item in working[t]:
+                  if len(selected[t]) >= TARGET_PER_TRANSPORT:
                       break
 
                   if item["host"] in seen_hosts:
                       continue
 
                   seen_hosts.add(item["host"])
-                  selected[p].append(item)
+                  selected[t].append(item)
 
           result = []
+          counters = {}
 
-          for p in PROTOCOLS:
-              counters = {}
-
-              for item in selected[p]:
+          for t in TRANSPORTS:
+              for item in selected[t]:
                   country = item["countryCode"].lower()
                   counters[country] = counters.get(country, 0) + 1
 
@@ -1020,14 +1022,14 @@ jobs:
                   })
 
           print("Final distribution:")
-          print(json.dumps({p: len(selected[p]) for p in PROTOCOLS}, indent=2))
+          print(json.dumps({t: len(selected[t]) for t in TRANSPORTS}, indent=2))
           print(f"Total working servers: {len(result)}")
 
-          for p in PROTOCOLS:
-              if len(selected[p]) < TARGET_PER_PROTOCOL:
+          for t in TRANSPORTS:
+              if len(selected[t]) < TARGET_PER_TRANSPORT:
                   print(
-                      f"WARNING: only {len(selected[p])}/{TARGET_PER_PROTOCOL} "
-                      f"working {p} servers found."
+                      f"WARNING: only {len(selected[t])}/{TARGET_PER_TRANSPORT} "
+                      f"working {t} servers found."
                   )
 
           # Never overwrite a good services.json with an empty one.
