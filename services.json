@@ -275,6 +275,16 @@
     "countryCode": "us"
   },
   {
+    "name": "United States 56",
+    "config": "trojan://bpb-trojan@104.18.182.198:443/?type=tcp&security=tls&sni=help.snapchat.com&allowInsecure=1#bpb",
+    "countryCode": "us"
+  },
+  {
+    "name": "United States 57",
+    "config": "trojan://9e7caa3b-ca9c-40ba-9ea0-f0c992359239@172.67.220.93:443/?type=tcp&security=tls&sni=help.snapchat.com",
+    "countryCode": "us"
+  },
+  {
     "name": "Japan 1",
     "config": "vless://f4a4498a-c02f-4862-93ae-8f495c9cd2c0@172.238.18.103:443?fp=chrome&host=itunes.apple.com&path=%2Fws&pbk=BDt3yJpYIovC6b1iJF2h8qH4LfQAoSC0u3iVa0cFeSM&security=reality&sid=6ff775ae&sni=itunes.apple.com&type=ws#vless-2041509417",
     "countryCode": "jp"
