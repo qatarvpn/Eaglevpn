@@ -280,6 +280,11 @@
     "countryCode": "us"
   },
   {
+    "name": "United States 43",
+    "config": "trojan://ca71cf46-cebd-42f1-8c1f-42f60dac6246@157.254.38.210:20003/?type=tcp&security=tls&sni=hk.catxstar.com#United%20States",
+    "countryCode": "us"
+  },
+  {
     "name": "United Kingdom 1",
     "config": "vless://afaa13a7-f578-4d29-9396-caf1cc7fe49b@45.61.138.145:443?alpn=h2&fp=chrome&security=tls&serviceName=assets0949de8b9829&sni=lond-1.turbo-tunnel.com&type=grpc#vless-2128630769",
     "countryCode": "gb"
