@@ -424,6 +424,24 @@
     "config": "hy2://dongtaiwang.com@198.247.124.187:23456?insecure=1&sni=198.247.124.187#hysteria2-2080037077",
     "countryCode": "us"
   },
+  
+  {
+    "name": "United States 45",
+    "config": "trojan://ca71cf46-cebd-42f1-8c1f-42f60dac6246@157.254.38.210:20003/?type=tcp&security=tls&sni=hk.catxstar.com#United%20States",
+    "countryCode": "us"
+  },
+  
+  {
+    "name": "United States 46",
+    "config": "trojan://sshs8_6481354771@86.38.247.109:2087/?type=tcp&security=tls&sni=ul-singapore1.09vpn.com&fp=chrome#United%20States",
+    "countryCode": "us"
+  },
+  
+  {
+    "name": "Poland 2",
+    "config": "trojan://2wVh7zEyoTHQ6VXyzWq_2spKGsGaXhKh@151.115.101.137:443/?type=tcp&security=tls&sni=link.snapchat.com&alpn=h2%2Chttp%2F1.1&fp=firefox#Poland",
+    "countryCode": "pl"
+  },
   {
     "name": "France 1",
     "config": "hy2://github.com%2FAlvin9999-newpac%2Ffanqiang@62.210.7.139:60111?insecure=1&sni=62.210.7.139#hysteria2-1854030099",
