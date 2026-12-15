@@ -28,8 +28,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Runs the expensive update only when 48 hours have passed
-      # since the last successfully pushed update.
       - name: Check 48-hour interval
         id: interval
         shell: bash
@@ -39,14 +37,13 @@ jobs:
           python - <<'PY'
           from datetime import datetime, timezone, timedelta
           from pathlib import Path
+          import os
 
           stamp = Path(".github/server-update-last-success.txt")
           now = datetime.now(timezone.utc)
+          run_update = True
 
-          if not stamp.exists():
-              print("No previous successful update timestamp. Starting update.")
-              run_update = True
-          else:
+          if stamp.exists():
               raw = stamp.read_text(encoding="utf-8").strip()
               try:
                   previous = datetime.fromisoformat(raw.replace("Z", "+00:00"))
@@ -56,17 +53,18 @@ jobs:
                   run_update = elapsed >= timedelta(hours=48)
                   print(f"Last successful update: {previous.isoformat()}")
                   print(f"Elapsed: {elapsed}")
-                  print("48 hours passed. Starting update." if run_update
-                        else "Less than 48 hours. Skipping update.")
+                  print("Starting update." if run_update else "Less than 48 hours. Skipping.")
               except ValueError:
-                  print("Invalid timestamp. Running update and replacing timestamp.")
+                  print("Invalid timestamp. Starting update.")
                   run_update = True
+          else:
+              print("No previous timestamp. Starting update.")
 
-          if __import__("os").environ.get("FORCE") == "true":
-              print("Manual run with force. Starting update.")
+          if os.environ.get("FORCE") == "true":
+              print("Manual force enabled.")
               run_update = True
 
-          with open(__import__("os").environ["GITHUB_OUTPUT"], "a") as output:
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write(f"should_run={'true' if run_update else 'false'}\n")
           PY
 
@@ -76,11 +74,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -e
-
+          set -euo pipefail
           mkdir -p /tmp/vpn_sources
-
-          echo "Fetching country files..."
 
           curl -fsSL \
             -H "Authorization: Bearer $GH_TOKEN" \
@@ -88,369 +83,233 @@ jobs:
             -o /tmp/files.json
 
           python - <<'PY'
-          import json
-          import os
-          import urllib.request
+          import json, os, urllib.request
 
-          API_FILE = "/tmp/files.json"
-          OUT_DIR = "/tmp/vpn_sources"
-
-          with open(API_FILE, "r", encoding="utf-8") as f:
+          with open("/tmp/files.json", encoding="utf-8") as f:
               files = json.load(f)
 
           downloaded = 0
-
           for item in files:
-              filename = item.get("name", "")
-
-              if not filename.startswith("v2ray-base64-"):
+              name = item.get("name", "")
+              if not (name.startswith("v2ray-base64-") and name.endswith(".txt")):
                   continue
-
-              if not filename.endswith(".txt"):
-                  continue
-
-              country = filename[len("v2ray-base64-"):-len(".txt")].lower()
-
-              if not country:
-                  continue
-
+              country = name[len("v2ray-base64-"):-4].lower()
               url = item.get("download_url")
-
-              if not url:
+              if not country or not url:
                   continue
-
-              output = os.path.join(OUT_DIR, f"{country}.txt")
-
-              print(f"Downloading: {filename}")
-              urllib.request.urlretrieve(url, output)
+              print(f"Downloading {name}")
+              urllib.request.urlretrieve(url, f"/tmp/vpn_sources/{country}.txt")
               downloaded += 1
 
           print(f"Downloaded {downloaded} country files.")
-
-          if downloaded == 0:
+          if not downloaded:
               raise SystemExit("No country subscription files found.")
           PY
 
-      - name: Install sing-box (real proxy client used for testing)
+      - name: Install sing-box
         if: steps.interval.outputs.should_run == 'true'
         shell: bash
         run: |
-          set -e
-
+          set -euo pipefail
           SB_VERSION="1.12.0"
-
           curl -fsSL \
             "https://github.com/SagerNet/sing-box/releases/download/v${SB_VERSION}/sing-box-${SB_VERSION}-linux-amd64.tar.gz" \
             -o /tmp/sing-box.tar.gz
-
           tar -xzf /tmp/sing-box.tar.gz -C /tmp
-
           sudo install -m 755 \
             "/tmp/sing-box-${SB_VERSION}-linux-amd64/sing-box" \
             /usr/local/bin/sing-box
-
           sing-box version
 
-      - name: Collect candidate servers
+      # Old entries are added to the candidate pool first and are tested again.
+      # New subscription candidates are sampled per transport. No SNI rewriting
+      # or other modification is performed on any URI.
+      - name: Collect old and new candidates
         if: steps.interval.outputs.should_run == 'true'
         shell: bash
         run: |
-          set -e
-
+          set -euo pipefail
           python - <<'PY'
-          import base64
-          import ipaddress
-          import json
-          import os
-          import random
-          import re
-          from urllib.parse import urlsplit, parse_qsl, urlencode
+          import base64, ipaddress, json, os, random, re
+          from urllib.parse import urlsplit, parse_qsl
 
           SOURCE_DIR = "/tmp/vpn_sources"
           OUTPUT = "/tmp/candidates.json"
+          MAX_NEW_PER_TRANSPORT = 250
 
-          # How many candidates PER TRANSPORT are tested for real.
-          # Only TARGET_PER_TRANSPORT are finally kept, so we test more
-          # than needed to compensate for dead servers.
-          MAX_PER_TRANSPORT = 250
-
-          # All four protocols are collected with every supported transport.
-          PROTOCOLS = ("vless", "trojan", "ss", "hysteria2")
-
-          # Transports shown in the app: TCP, WebSocket, gRPC, HTTP/H2,
-          # HTTPUpgrade, QUIC (Hysteria2). Keep identical to the next step.
           TRANSPORTS = ("tcp", "ws", "grpc", "http", "httpupgrade", "quic")
-
-          TRANSPORT_ALIASES = {
-              "tcp": "tcp",
-              "ws": "ws",
-              "websocket": "ws",
-              "grpc": "grpc",
-              "http": "http",
-              "h2": "http",
-              "httpupgrade": "httpupgrade",
+          ALIASES = {
+              "tcp": "tcp", "ws": "ws", "websocket": "ws",
+              "grpc": "grpc", "http": "http", "h2": "http",
+              "httpupgrade": "httpupgrade"
           }
-
-          # Trojan servers with plain TCP transport get their SNI replaced
-          # with this value. Other transports are left untouched.
-          TROJAN_SNI = "link.snapchat.com"
 
           def decode_subscription(text):
               text = text.strip()
-
               if not text:
                   return []
-
-              plain_lines = [l.strip() for l in text.splitlines() if l.strip()]
-
-              if any(
-                  l.lower().startswith(
-                      ("ss://", "hysteria2://", "hy2://", "trojan://", "vless://")
-                  )
-                  for l in plain_lines
-              ):
-                  return plain_lines
-
+              lines = [x.strip() for x in text.splitlines() if x.strip()]
+              prefixes = ("ss://", "hysteria2://", "hy2://", "trojan://", "vless://")
+              if any(x.lower().startswith(prefixes) for x in lines):
+                  return lines
               compact = re.sub(r"\s+", "", text)
-              padding = "=" * (-len(compact) % 4)
-
+              compact += "=" * (-len(compact) % 4)
               for decoder in (base64.b64decode, base64.urlsafe_b64decode):
                   try:
-                      decoded = decoder(compact + padding).decode(
-                          "utf-8", errors="ignore"
-                      )
-                      lines = [l.strip() for l in decoded.splitlines() if l.strip()]
-                      if lines:
-                          return lines
+                      decoded = decoder(compact).decode("utf-8", errors="ignore")
+                      result = [x.strip() for x in decoded.splitlines() if x.strip()]
+                      if result:
+                          return result
                   except Exception:
                       pass
-
               return []
 
-          def get_protocol(uri):
-              lower = uri.lower()
-
-              if lower.startswith("ss://"):
-                  return "ss"
-              if lower.startswith("hysteria2://") or lower.startswith("hy2://"):
-                  return "hysteria2"
-              if lower.startswith("trojan://"):
-                  return "trojan"
-              if lower.startswith("vless://"):
-                  return "vless"
-
+          def protocol_of(uri):
+              u = uri.lower()
+              if u.startswith("vless://"): return "vless"
+              if u.startswith("trojan://"): return "trojan"
+              if u.startswith("ss://"): return "ss"
+              if u.startswith(("hysteria2://", "hy2://")): return "hysteria2"
               return None
 
-          def normalize_host(host):
+          def norm_host(host):
               if not host:
                   return None
-
-              host = str(host).strip()
-
-              if host.startswith("[") and host.endswith("]"):
-                  host = host[1:-1]
-
-              host = host.rstrip(".")
-
-              if not host:
-                  return None
-
+              host = str(host).strip().strip("[]").rstrip(".")
               try:
                   return str(ipaddress.ip_address(host))
               except ValueError:
-                  pass
+                  return host.lower()
 
-              return host.lower()
-
-          def decode_ss_host(uri):
+          def ss_host(uri):
               try:
-                  parsed = urlsplit(uri)
-
-                  if parsed.hostname:
-                      return parsed.hostname
-
-                  netloc = parsed.netloc
-
-                  if "@" not in netloc:
+                  p = urlsplit(uri)
+                  if p.hostname:
+                      return p.hostname
+                  encoded = p.netloc.split("@", 1)[0]
+                  if "@" not in p.netloc:
                       return None
-
-                  encoded = netloc.split("@", 1)[0]
-                  padding = "=" * (-len(encoded) % 4)
-
-                  decoded = base64.urlsafe_b64decode(encoded + padding).decode(
-                      "utf-8", errors="ignore"
-                  )
-
-                  if "@" in decoded:
-                      endpoint = decoded.rsplit("@", 1)[1]
-
-                      if ":" in endpoint:
-                          return endpoint.rsplit(":", 1)[0]
-
+                  encoded += "=" * (-len(encoded) % 4)
+                  decoded = base64.urlsafe_b64decode(encoded).decode("utf-8", "ignore")
+                  endpoint = decoded.rsplit("@", 1)[-1]
+                  return endpoint.rsplit(":", 1)[0] if ":" in endpoint else None
               except Exception:
-                  pass
+                  return None
 
-              return None
-
-          def get_server_host(uri):
-              protocol = get_protocol(uri)
-
+          def host_of(uri, protocol):
               if protocol == "ss":
-                  host = decode_ss_host(uri)
-                  return normalize_host(host) if host else None
-
+                  return norm_host(ss_host(uri))
               try:
-                  host = urlsplit(uri).hostname
-                  if host:
-                      return normalize_host(host)
+                  return norm_host(urlsplit(uri).hostname)
               except Exception:
-                  pass
+                  return None
 
-              return None
-
-          def get_transport(uri, protocol):
-              """Return the normalized transport name, or None if unsupported."""
+          def transport_of(uri, protocol):
               if protocol == "hysteria2":
                   return "quic"
-
               if protocol == "ss":
-                  if "plugin=" in uri.lower():
-                      return None
-                  return "tcp"
-
+                  return None if "plugin=" in uri.lower() else "tcp"
               try:
                   query = uri.split("#", 1)[0].partition("?")[2]
                   q = {k.lower(): v for k, v in parse_qsl(query, keep_blank_values=True)}
+                  t = ALIASES.get((q.get("type") or "tcp").strip().lower())
+                  if t is None:
+                      return None
+                  if t == "tcp" and (q.get("headertype") or "none").lower() not in ("none", ""):
+                      return None
+                  return t
               except Exception:
                   return None
 
-              t = TRANSPORT_ALIASES.get((q.get("type") or "tcp").strip().lower())
-
-              if t is None:
+          def make_item(uri, country, is_old):
+              uri = uri.strip()
+              protocol = protocol_of(uri)
+              if not protocol:
                   return None
-
-              if t == "tcp" and (q.get("headertype") or "none").lower() not in ("none", ""):
+              transport = transport_of(uri, protocol)
+              host = host_of(uri, protocol)
+              if not transport or not host:
                   return None
+              return {
+                  "protocol": protocol,
+                  "transport": transport,
+                  "config": uri,
+                  "countryCode": (country or "xx").lower(),
+                  "host": host,
+                  "is_old": bool(is_old)
+              }
 
-              return t
+          candidates = []
+          seen_configs = set()
 
-          def rewrite_trojan(uri):
-              """Force TCP transport and set SNI to TROJAN_SNI."""
-              base, hash_sep, frag = uri.partition("#")
-              main, _, query = base.partition("?")
-
-              params = [
-                  (k, v) for k, v in parse_qsl(query, keep_blank_values=True)
-                  if k.lower() not in (
-                      "type", "path", "host", "servicename", "headertype",
-                      "mode", "authority", "sni", "peer", "security",
-                      "allowinsecure", "insecure",
-                  )
-              ]
-
-              params += [
-                  ("security", "tls"),
-                  ("sni", TROJAN_SNI),
-                  ("type", "tcp"),
-                  # The real server certificate does not match the new SNI.
-                  ("allowInsecure", "1"),
-              ]
-
-              return main + "?" + urlencode(params) + (hash_sep + frag if hash_sep else "")
+          # Load old list first so its working entries receive priority later.
+          if os.path.exists("services.json"):
+              try:
+                  with open("services.json", encoding="utf-8") as f:
+                      old_services = json.load(f)
+                  if isinstance(old_services, list):
+                      for entry in old_services:
+                          if not isinstance(entry, dict):
+                              continue
+                          item = make_item(
+                              entry.get("config", ""),
+                              entry.get("countryCode", "xx"),
+                              True
+                          )
+                          if item and item["config"] not in seen_configs:
+                              candidates.append(item)
+                              seen_configs.add(item["config"])
+                  print(f"Loaded {sum(1 for x in candidates if x['is_old'])} old entries.")
+              except Exception as e:
+                  raise SystemExit(f"Could not safely read existing services.json: {e}")
 
           pools = {t: [] for t in TRANSPORTS}
-          seen_configs = set()
-          skipped_unsupported = 0
-
-          files = sorted(f for f in os.listdir(SOURCE_DIR) if f.endswith(".txt"))
+          files = sorted(x for x in os.listdir(SOURCE_DIR) if x.endswith(".txt"))
           print(f"Found {len(files)} country files.")
 
           for filename in files:
               country = filename[:-4].lower()
-              path = os.path.join(SOURCE_DIR, filename)
-
-              try:
-                  with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                      raw = f.read()
-              except Exception as e:
-                  print(f"Failed reading {filename}: {e}")
-                  continue
-
-              for line in decode_subscription(raw):
-                  uri = line.strip().replace("\r", "").replace("\n", "")
-
-                  if not uri:
+              with open(os.path.join(SOURCE_DIR, filename), encoding="utf-8", errors="ignore") as f:
+                  raw = f.read()
+              for uri in decode_subscription(raw):
+                  item = make_item(uri, country, False)
+                  if not item or item["config"] in seen_configs:
                       continue
+                  seen_configs.add(item["config"])
+                  pools[item["transport"]].append(item)
 
-                  protocol = get_protocol(uri)
-
-                  if protocol is None or protocol not in PROTOCOLS:
-                      continue
-
-                  if uri in seen_configs:
-                      continue
-
-                  transport = get_transport(uri, protocol)
-
-                  if transport is None:
-                      skipped_unsupported += 1
-                      continue
-
-                  host = get_server_host(uri)
-
-                  if not host:
-                      continue
-
-                  seen_configs.add(uri)
-
-                  original_uri = uri
-
-                  # SNI is changed only for trojan over plain TCP.
-                  if protocol == "trojan" and transport == "tcp":
-                      uri = rewrite_trojan(uri)
-
-                  pools[transport].append({
-                      "protocol": protocol,
-                      "transport": transport,
-                      "config": uri,
-                      # Only set when the saved link differs from the tested link.
-                      "original_config": original_uri if uri != original_uri else None,
-                      "countryCode": country,
-                      "host": host,
-                  })
-
-          print(f"Skipped unsupported transports: {skipped_unsupported}")
-
-          candidates = []
-
-          for t in TRANSPORTS:
-              items = pools[t]
+          for transport in TRANSPORTS:
+              items = pools[transport]
               random.shuffle(items)
-              print(f"{t:12s}: {len(items)} available, testing {min(len(items), MAX_PER_TRANSPORT)}")
-              candidates.extend(items[:MAX_PER_TRANSPORT])
+
+              # Trojan over plain TCP is intentionally uncapped: every new
+              # Trojan TCP candidate is tested. Other transports are sampled.
+              if transport == "tcp":
+                  trojan_tcp = [x for x in items
+                                if x["protocol"] == "trojan"]
+                  other_tcp = [x for x in items
+                               if x["protocol"] != "trojan"]
+                  chosen = trojan_tcp + other_tcp[:MAX_NEW_PER_TRANSPORT]
+              else:
+                  chosen = items[:MAX_NEW_PER_TRANSPORT]
+
+              candidates.extend(chosen)
+              print(f"{transport:12s}: {len(items)} new available; {len(chosen)} queued.")
 
           with open(OUTPUT, "w", encoding="utf-8") as f:
               json.dump(candidates, f, ensure_ascii=False)
 
-          print(f"Total candidates to test: {len(candidates)}")
+          print(f"Total candidates (old + new): {len(candidates)}")
           PY
 
-      - name: Test servers with a real proxy connection and generate services.json
+      - name: Test all candidates with real proxy traffic
         if: steps.interval.outputs.should_run == 'true'
         shell: bash
         run: |
-          set -e
-
+          set -euo pipefail
           python - <<'PY'
-          import base64
-          import json
-          import os
-          import re
-          import shutil
-          import socket
-          import subprocess
-          import tempfile
-          import time
+          import base64, ipaddress, json, os, re, shutil, socket
+          import subprocess, tempfile, time
           from concurrent.futures import ThreadPoolExecutor
           from urllib.parse import parse_qs, unquote
 
@@ -458,63 +317,35 @@ jobs:
           OUTPUT = "services.json"
           SING_BOX = "/usr/local/bin/sing-box"
 
-          # Up to 30 working servers per transport (180 in total at most).
-          TARGET_PER_TRANSPORT = 30
-          PROTOCOLS = ("vless", "trojan", "ss", "hysteria2")
           TRANSPORTS = ("tcp", "ws", "grpc", "http", "httpupgrade", "quic")
-
+          TARGET_PER_TRANSPORT = 30
           WORKERS = 40
-
-          # A server is tested up to TEST_ATTEMPTS times and counts as dead only
-          # if EVERY attempt fails. Retries stop once the test phase has run for
-          # RETRY_BUDGET seconds, so the job can never hit its time limit.
           TEST_ATTEMPTS = 3
-          RETRY_BUDGET = 55 * 60
           RETRY_PAUSE = 3
-
-          # Reasons that retrying cannot fix.
-          NO_RETRY = ("unsupported", "bad-config")
+          RETRY_BUDGET = 55 * 60
           BASE_PORT = 20000
           CURL_TIMEOUT = 10
 
-          # A server is "working" only if real traffic passes through it:
-          #  1) HTTPS request through the proxy returns 204 on two
-          #     independent endpoints.
-          #  2) The public IP seen through the proxy is a valid IP and
-          #     is DIFFERENT from the runner's own IP.
           GENERATE_204_URLS = (
               "https://www.gstatic.com/generate_204",
               "https://cp.cloudflare.com/generate_204",
           )
-          IP_ECHO_URLS = (
-              "https://api.ipify.org",
-              "https://ifconfig.me/ip",
-          )
+          IP_ECHO_URLS = ("https://api.ipify.org", "https://ifconfig.me/ip")
 
           COUNTRY_NAMES = {
-              "us": "United States", "gb": "United Kingdom", "ca": "Canada",
-              "de": "Germany", "fr": "France", "nl": "Netherlands",
-              "jp": "Japan", "sg": "Singapore", "hk": "Hong Kong",
-              "kr": "South Korea", "tw": "Taiwan", "in": "India",
-              "ae": "United Arab Emirates", "au": "Australia", "es": "Spain",
-              "it": "Italy", "pl": "Poland", "se": "Sweden", "fi": "Finland",
-              "ro": "Romania", "id": "Indonesia", "my": "Malaysia",
-              "th": "Thailand", "vn": "Vietnam", "br": "Brazil",
-              "mx": "Mexico", "ch": "Switzerland", "at": "Austria",
-              "be": "Belgium", "dk": "Denmark", "no": "Norway",
-              "cz": "Czech Republic", "ua": "Ukraine", "tr": "Turkey",
-              "ru": "Russia", "il": "Israel", "za": "South Africa",
-              "pt": "Portugal", "gr": "Greece", "ie": "Ireland",
-              "nz": "New Zealand", "ph": "Philippines", "pk": "Pakistan",
-              "bd": "Bangladesh", "ar": "Argentina", "cl": "Chile",
-              "co": "Colombia", "pe": "Peru",
+              "us":"United States","gb":"United Kingdom","ca":"Canada","de":"Germany",
+              "fr":"France","nl":"Netherlands","jp":"Japan","sg":"Singapore",
+              "hk":"Hong Kong","kr":"South Korea","tw":"Taiwan","in":"India",
+              "ae":"United Arab Emirates","au":"Australia","es":"Spain","it":"Italy",
+              "pl":"Poland","se":"Sweden","fi":"Finland","ro":"Romania",
+              "id":"Indonesia","my":"Malaysia","th":"Thailand","vn":"Vietnam",
+              "br":"Brazil","mx":"Mexico","ch":"Switzerland","at":"Austria",
+              "be":"Belgium","dk":"Denmark","no":"Norway","cz":"Czech Republic",
+              "ua":"Ukraine","tr":"Turkey","ru":"Russia","il":"Israel",
+              "za":"South Africa","pt":"Portugal","gr":"Greece","ie":"Ireland",
+              "nz":"New Zealand","ph":"Philippines","pk":"Pakistan","bd":"Bangladesh",
+              "ar":"Argentina","cl":"Chile","co":"Colombia","pe":"Peru"
           }
-
-          IP_RE = re.compile(r"^(\d{1,3}(\.\d{1,3}){3}|[0-9a-fA-F:]{3,45})$")
-
-          # ------------------------------------------------------------
-          # URI -> sing-box outbound
-          # ------------------------------------------------------------
 
           def b64d(s):
               s = s.strip().replace("-", "+").replace("_", "/")
@@ -526,579 +357,487 @@ jobs:
 
           def parse_hostport(hp):
               hp = hp.strip().rstrip("/")
-
               m = re.match(r"^\[([^\]]+)\](?::(\d+))?", hp)
               if m:
                   return m.group(1), int(m.group(2) or 443)
-
-              host, _, port = hp.rpartition(":")
-
-              if not host:
+              host, sep, port = hp.rpartition(":")
+              if not sep:
                   return hp, 443
-
               m = re.match(r"\d+", port)
               return host, int(m.group(0)) if m else 443
 
           def split_uri(uri):
-              scheme, _, rest = uri.partition("://")
-              rest, _, _frag = rest.partition("#")
+              _, _, rest = uri.partition("://")
+              rest = rest.split("#", 1)[0]
               rest, _, query = rest.partition("?")
-
               userinfo, at, hostport = rest.rpartition("@")
               if not at:
                   userinfo, hostport = "", rest
-
               hostport = hostport.split("/")[0]
               q = {k: v[0] for k, v in parse_qs(query).items()}
-
-              return scheme.lower(), unquote(userinfo), hostport, q
+              return unquote(userinfo), hostport, q
 
           def build_tls(q, host, default_on):
               sec = (q.get("security") or ("tls" if default_on else "none")).lower()
-
               if sec in ("", "none"):
                   return None
-
               if sec not in ("tls", "reality", "xtls"):
                   raise ValueError("unsupported security")
-
               tls = {
                   "enabled": True,
-                  "server_name": q.get("sni") or q.get("peer") or q.get("host") or host,
+                  "server_name": q.get("sni") or q.get("peer") or q.get("host") or host
               }
-
               if truthy(q.get("allowInsecure", "0")) or truthy(q.get("insecure", "0")):
                   tls["insecure"] = True
-
               if q.get("alpn"):
-                  alpn = [a for a in unquote(q["alpn"]).split(",") if a]
+                  alpn = [x for x in unquote(q["alpn"]).split(",") if x]
                   if alpn:
                       tls["alpn"] = alpn
-
               fp = q.get("fp")
-
               if sec == "reality":
                   if not q.get("pbk"):
                       raise ValueError("reality without public key")
-
                   tls["reality"] = {
                       "enabled": True,
                       "public_key": q["pbk"],
-                      "short_id": q.get("sid", ""),
+                      "short_id": q.get("sid", "")
                   }
                   fp = fp or "chrome"
-
               if fp:
                   tls["utls"] = {"enabled": True, "fingerprint": fp}
-
               return tls
 
           def build_transport(q):
               t = (q.get("type") or "tcp").lower()
               path = unquote(q.get("path", ""))
               host_header = q.get("host", "")
-
               if t == "tcp":
                   if (q.get("headerType") or "none").lower() not in ("none", ""):
                       raise ValueError("tcp http header obfs unsupported")
                   return None
-
               if t in ("ws", "websocket"):
-                  tr = {"type": "ws", "path": path or "/"}
-                  if host_header:
-                      tr["headers"] = {"Host": host_header}
+                  tr = {"type":"ws", "path":path or "/"}
+                  if host_header: tr["headers"] = {"Host":host_header}
                   return tr
-
               if t == "grpc":
-                  return {
-                      "type": "grpc",
-                      "service_name": q.get("serviceName") or path.strip("/"),
-                  }
-
+                  return {"type":"grpc", "service_name":q.get("serviceName") or path.strip("/")}
               if t in ("http", "h2"):
-                  tr = {"type": "http", "path": path or "/"}
-                  if host_header:
-                      tr["host"] = [h for h in host_header.split(",") if h]
+                  tr = {"type":"http", "path":path or "/"}
+                  if host_header: tr["host"] = [x for x in host_header.split(",") if x]
                   return tr
-
               if t == "httpupgrade":
-                  tr = {"type": "httpupgrade", "path": path or "/"}
-                  if host_header:
-                      tr["host"] = host_header
+                  tr = {"type":"httpupgrade", "path":path or "/"}
+                  if host_header: tr["host"] = host_header
                   return tr
-
               raise ValueError(f"unsupported transport {t}")
 
           def build_vless(uri):
-              _, uuid, hp, q = split_uri(uri)
+              uuid, hp, q = split_uri(uri)
               host, port = parse_hostport(hp)
-
               if (q.get("encryption") or "none").lower() not in ("none", ""):
                   raise ValueError("vless encryption unsupported")
-
-              ob = {
-                  "type": "vless",
-                  "tag": "proxy",
-                  "server": host,
-                  "server_port": port,
-                  "uuid": uuid,
-              }
-
-              if q.get("flow"):
-                  ob["flow"] = q["flow"]
-              else:
-                  ob["packet_encoding"] = "xudp"
-
+              ob = {"type":"vless","tag":"proxy","server":host,"server_port":port,"uuid":uuid}
+              if q.get("flow"): ob["flow"] = q["flow"]
+              else: ob["packet_encoding"] = "xudp"
               tls = build_tls(q, host, False)
-              if tls:
-                  ob["tls"] = tls
-
+              if tls: ob["tls"] = tls
               tr = build_transport(q)
-              if tr:
-                  ob["transport"] = tr
-
+              if tr: ob["transport"] = tr
               return ob
 
           def build_trojan(uri):
-              _, password, hp, q = split_uri(uri)
+              password, hp, q = split_uri(uri)
               host, port = parse_hostport(hp)
-
-              ob = {
-                  "type": "trojan",
-                  "tag": "proxy",
-                  "server": host,
-                  "server_port": port,
-                  "password": password,
-              }
-
+              ob = {"type":"trojan","tag":"proxy","server":host,"server_port":port,"password":password}
               tls = build_tls(q, host, True)
-              if tls:
-                  ob["tls"] = tls
-
+              if tls: ob["tls"] = tls
               tr = build_transport(q)
-              if tr:
-                  ob["transport"] = tr
-
+              if tr: ob["transport"] = tr
               return ob
 
           def build_hysteria2(uri):
-              _, auth, hp, q = split_uri(uri)
+              auth, hp, q = split_uri(uri)
               host, port = parse_hostport(hp)
-
-              tls = {
-                  "enabled": True,
-                  "server_name": q.get("sni") or host,
-                  "alpn": ["h3"],
-              }
-
-              if truthy(q.get("insecure", "0")) or truthy(q.get("allowInsecure", "0")):
+              tls = {"enabled":True,"server_name":q.get("sni") or host,"alpn":["h3"]}
+              if truthy(q.get("insecure","0")) or truthy(q.get("allowInsecure","0")):
                   tls["insecure"] = True
-
               ob = {
-                  "type": "hysteria2",
-                  "tag": "proxy",
-                  "server": host,
-                  "server_port": port,
-                  "password": auth,
-                  "tls": tls,
+                  "type":"hysteria2","tag":"proxy","server":host,
+                  "server_port":port,"password":auth,"tls":tls
               }
-
               obfs = q.get("obfs")
-
               if obfs:
-                  if obfs != "salamander":
-                      raise ValueError("unsupported hysteria2 obfs")
-                  ob["obfs"] = {
-                      "type": "salamander",
-                      "password": q.get("obfs-password", ""),
-                  }
-
+                  if obfs != "salamander": raise ValueError("unsupported hysteria2 obfs")
+                  ob["obfs"] = {"type":"salamander","password":q.get("obfs-password","")}
               return ob
 
           def build_ss(uri):
-              body = uri[5:].split("#", 1)[0]
+              body = uri[5:].split("#",1)[0]
               body, _, query = body.partition("?")
-              q = {k: v[0] for k, v in parse_qs(query).items()}
-
-              if q.get("plugin"):
-                  raise ValueError("ss plugin unsupported")
-
+              q = {k:v[0] for k,v in parse_qs(query).items()}
+              if q.get("plugin"): raise ValueError("ss plugin unsupported")
               body = body.rstrip("/")
-
               if "@" in body:
-                  userinfo, hostport = body.rsplit("@", 1)
+                  userinfo, hp = body.rsplit("@",1)
                   userinfo = unquote(userinfo)
-                  if ":" not in userinfo:
-                      userinfo = b64d(userinfo)
+                  if ":" not in userinfo: userinfo = b64d(userinfo)
               else:
                   decoded = b64d(unquote(body))
-                  if "@" not in decoded:
-                      raise ValueError("bad ss uri")
-                  userinfo, hostport = decoded.rsplit("@", 1)
-
+                  if "@" not in decoded: raise ValueError("bad ss uri")
+                  userinfo, hp = decoded.rsplit("@",1)
               method, _, password = userinfo.partition(":")
-
-              if not method or not password:
-                  raise ValueError("bad ss credentials")
-
-              host, port = parse_hostport(hostport)
-
+              if not method or not password: raise ValueError("bad ss credentials")
+              host, port = parse_hostport(hp)
               return {
-                  "type": "shadowsocks",
-                  "tag": "proxy",
-                  "server": host,
-                  "server_port": port,
-                  "method": method,
-                  "password": password,
+                  "type":"shadowsocks","tag":"proxy","server":host,
+                  "server_port":port,"method":method,"password":password
               }
 
           BUILDERS = {
-              "ss": build_ss,
-              "hysteria2": build_hysteria2,
-              "trojan": build_trojan,
-              "vless": build_vless,
+              "vless":build_vless, "trojan":build_trojan,
+              "hysteria2":build_hysteria2, "ss":build_ss
           }
 
-          # ------------------------------------------------------------
-          # Real connectivity test
-          # ------------------------------------------------------------
-
           def curl(url, port=None, write_out=None):
-              cmd = [
-                  "curl", "-sS",
-                  "--connect-timeout", "8",
-                  "--max-time", str(CURL_TIMEOUT),
-              ]
-
-              if port:
-                  cmd += ["--socks5-hostname", f"127.0.0.1:{port}"]
-
-              if write_out:
-                  cmd += ["-o", "/dev/null", "-w", write_out]
-
+              cmd = ["curl","-sS","--connect-timeout","8","--max-time",str(CURL_TIMEOUT)]
+              if port: cmd += ["--socks5-hostname",f"127.0.0.1:{port}"]
+              if write_out: cmd += ["-o","/dev/null","-w",write_out]
               cmd.append(url)
-
-              r = subprocess.run(cmd, capture_output=True, text=True)
-
-              if r.returncode != 0:
-                  return None
-
-              return r.stdout.strip()
+              r = subprocess.run(cmd,capture_output=True,text=True)
+              return r.stdout.strip() if r.returncode == 0 else None
 
           def get_ip(port=None):
               for url in IP_ECHO_URLS:
-                  out = curl(url, port)
-                  if out and IP_RE.match(out):
-                      return out
+                  out = curl(url,port)
+                  if out:
+                      try:
+                          return str(ipaddress.ip_address(out.strip()))
+                      except ValueError:
+                          pass
               return None
 
           DIRECT_IP = get_ip()
           print(f"Runner direct IP: {DIRECT_IP}")
 
-          WORK = tempfile.mkdtemp(prefix="sb_")
+          candidates = json.load(open(CANDIDATES, encoding="utf-8"))
+          print(f"Testing {len(candidates)} old + new candidates with {WORKERS} workers.")
 
-          fail_samples = {}
-          last_errs = {}
+          work = tempfile.mkdtemp(prefix="singbox_")
+          started = time.time()
 
-          def test_server(args):
-              idx, item = args
-              result = (None, "error")
-
-              # If the saved link was modified (trojan tcp SNI), the server is
-              # TESTED with the original link; the modified one is what is saved.
-              variants = [item.get("original_config") or item["config"]]
-
-              for vi, config in enumerate(variants):
-                  for attempt in range(TEST_ATTEMPTS):
-                      result = test_once(idx, item, f"{vi}_{attempt}", config)
-
-                      if result[1] == "ok" or result[1] in NO_RETRY:
-                          break
-
-                      if time.time() - started > RETRY_BUDGET:
-                          break
-
-                      time.sleep(RETRY_PAUSE)
-
-                  if result[1] == "ok":
-                      break
-
-              if result[1] != "ok":
-                  samples = fail_samples.setdefault(item["protocol"], [])
-                  if len(samples) < 5:
-                      samples.append((item["host"], result[1], last_errs.get(idx, "")))
-
-              return result[0], result[1]
-
-          def test_once(idx, item, attempt, config):
+          def test_once(idx, item, attempt):
               port = BASE_PORT + idx
-
               try:
-                  outbound = BUILDERS[item["protocol"]](config)
+                  outbound = BUILDERS[item["protocol"]](item["config"])
               except Exception as e:
-                  return None, "unsupported"
+                  return None, "unsupported", str(e)
 
-              d = os.path.join(WORK, f"{idx}_{attempt}")
-              os.makedirs(d, exist_ok=True)
-              cfg_path = os.path.join(d, "config.json")
-
+              folder = os.path.join(work, f"{idx}_{attempt}")
+              os.makedirs(folder, exist_ok=True)
+              cfg_path = os.path.join(folder, "config.json")
               cfg = {
-                  "log": {"level": "error"},
-                  "inbounds": [{
-                      "type": "socks",
-                      "tag": "in",
-                      "listen": "127.0.0.1",
-                      "listen_port": port,
+                  "log":{"level":"error"},
+                  "inbounds":[{
+                      "type":"socks","tag":"in","listen":"127.0.0.1","listen_port":port
                   }],
-                  "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
-                  "route": {"final": "proxy"},
+                  "outbounds":[outbound,{"type":"direct","tag":"direct"}],
+                  "route":{"final":"proxy"}
               }
-
-              with open(cfg_path, "w", encoding="utf-8") as f:
-                  json.dump(cfg, f)
+              with open(cfg_path,"w",encoding="utf-8") as f:
+                  json.dump(cfg,f)
 
               env = dict(os.environ)
               env["ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER"] = "true"
-
-              errf = open(os.path.join(d, "err.log"), "w")
-
-              def last_error():
-                  try:
-                      errf.flush()
-                      with open(os.path.join(d, "err.log"), "r", errors="ignore") as ef:
-                          lines = [l.strip() for l in ef.read().splitlines() if l.strip()]
-                      return lines[-1][:160] if lines else ""
-                  except Exception:
-                      return ""
-
+              err_path = os.path.join(folder,"err.log")
+              errf = open(err_path,"w")
               proc = subprocess.Popen(
-                  [SING_BOX, "run", "-c", cfg_path],
-                  stdout=subprocess.DEVNULL,
-                  stderr=errf,
-                  env=env,
+                  [SING_BOX,"run","-c",cfg_path],
+                  stdout=subprocess.DEVNULL,stderr=errf,env=env
               )
-
               try:
                   ready = False
-
                   for _ in range(40):
                       if proc.poll() is not None:
-                          return None, "bad-config"
-
+                          return None,"bad-config","sing-box exited during startup"
                       try:
-                          socket.create_connection(("127.0.0.1", port), 0.25).close()
+                          socket.create_connection(("127.0.0.1",port),0.25).close()
                           ready = True
                           break
                       except OSError:
                           time.sleep(0.15)
-
                   if not ready:
-                      return None, "core-not-ready"
+                      return None,"core-not-ready","local proxy did not start"
 
-                  times = []
-
+                  timings = []
                   for url in GENERATE_204_URLS:
-                      out = curl(url, port, "%{http_code} %{time_total}")
-
+                      out = curl(url,port,"%{http_code} %{time_total}")
                       if not out:
-                          return None, "no-traffic"
-
-                      code, _, t = out.partition(" ")
-
+                          return None,"no-traffic","curl failed"
+                      code, _, elapsed = out.partition(" ")
                       if code != "204":
-                          return None, f"http-{code}"
-
-                      times.append(float(t))
+                          return None,f"http-{code}","unexpected HTTP status"
+                      timings.append(float(elapsed))
 
                   ip = get_ip(port)
-
                   if not ip:
-                      return None, "no-ip-echo"
-
+                      return None,"no-ip-echo","could not verify exit IP"
                   if DIRECT_IP and ip == DIRECT_IP:
-                      return None, "traffic-not-proxied"
-
-                  return round(sum(times) / len(times) * 1000), "ok"
-
+                      return None,"traffic-not-proxied","exit IP equals runner IP"
+                  return round(sum(timings)/len(timings)*1000),"ok",""
               except Exception as e:
-                  return None, f"error"
-
+                  return None,"error",str(e)
               finally:
                   proc.terminate()
-                  try:
-                      proc.wait(timeout=3)
-                  except Exception:
-                      proc.kill()
-                  last_errs[idx] = last_error()
+                  try: proc.wait(timeout=3)
+                  except subprocess.TimeoutExpired: proc.kill()
                   errf.close()
 
-          with open(CANDIDATES, "r", encoding="utf-8") as f:
-              candidates = json.load(f)
-
-          print(f"Testing {len(candidates)} candidates with {WORKERS} workers...")
-
-          started = time.time()
-
-          with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-              results = list(ex.map(test_server, enumerate(candidates)))
-
-          shutil.rmtree(WORK, ignore_errors=True)
-
-          print(f"Testing finished in {time.time() - started:.0f}s")
-
-          working = {t: [] for t in TRANSPORTS}
-          stats = {t: {} for t in TRANSPORTS}
-
-          for item, (latency, reason) in zip(candidates, results):
-              t = item["transport"]
-              stats[t][reason] = stats[t].get(reason, 0) + 1
-
-              if reason == "ok":
-                  item["latency"] = latency
-                  working[t].append(item)
-
-          print("")
-          print("==============================")
-          for t in TRANSPORTS:
-              print(f"{t:12s} working={len(working[t])}  details={stats[t]}")
-          print("==============================")
-
-          print("trojan tcp: tested with the original SNI, saved with SNI = link.snapchat.com")
-
-          # A few examples of why servers failed (host, reason, last sing-box error).
-          for p in PROTOCOLS:
-              for host, reason, err in fail_samples.get(p, []):
-                  print(f"  failed {p:9s} {host} -> {reason} {err}")
-          print("")
-
-          # ------------------------------------------------------------
-          # Selection: only WORKING servers, one host used once globally.
-          # ------------------------------------------------------------
-
-          host_transports = {}
-
-          for t in TRANSPORTS:
-              for item in working[t]:
-                  host_transports.setdefault(item["host"], set()).add(t)
-
-          for t in TRANSPORTS:
-              working[t].sort(
-                  key=lambda i: (
-                      len(host_transports[i["host"]]),
-                      i["latency"],
-                      i["host"],
-                  )
-              )
-
-          seen_hosts = set()
-          selected = {t: [] for t in TRANSPORTS}
-
-          # Scarcest transport picks first so it is not starved.
-          for t in sorted(TRANSPORTS, key=lambda x: len(working[x])):
-              for item in working[t]:
-                  if len(selected[t]) >= TARGET_PER_TRANSPORT:
+          def test_server(pair):
+              idx,item = pair
+              last = (None,"error","")
+              for attempt in range(TEST_ATTEMPTS):
+                  last = test_once(idx,item,attempt)
+                  if last[1] == "ok":
+                      return last
+                  if last[1] in ("unsupported","bad-config"):
+                      return last
+                  if time.time()-started > RETRY_BUDGET:
                       break
+                  if attempt + 1 < TEST_ATTEMPTS:
+                      time.sleep(RETRY_PAUSE)
+              return last
 
-                  if item["host"] in seen_hosts:
-                      continue
+          with ThreadPoolExecutor(max_workers=WORKERS) as executor:
+              results = list(executor.map(test_server, enumerate(candidates)))
 
-                  seen_hosts.add(item["host"])
-                  selected[t].append(item)
+          shutil.rmtree(work,ignore_errors=True)
+          print(f"Testing finished in {time.time()-started:.0f}s")
 
-          result = []
+          working_old = []
+          working_new = []
+          stats = {}
+          failures = []
+
+          for item,result in zip(candidates,results):
+              latency,reason,error = result
+              stats[reason] = stats.get(reason,0)+1
+              if reason != "ok":
+                  if len(failures)<20:
+                      failures.append((item["protocol"],item["host"],reason,error[:140]))
+                  continue
+              verified = dict(item)
+              verified["latency"] = latency
+              (working_old if item.get("is_old") else working_new).append(verified)
+
+          print("Test results:",json.dumps(stats,indent=2))
+          for p,h,r,e in failures:
+              print(f"FAILED {p} {h}: {r} {e}")
+
+          # Selection policy:
+          # 1) Keep verified old entries first.
+          # 2) Add every verified Trojan-over-TCP candidate (not capped at 30).
+          # 3) Fill up to 30 for each other transport.
+          # A normalized server IP can appear only once across the entire output.
+          def priority(item):
+              return (item["latency"],item["host"],item["config"])
+
+          working_old.sort(key=priority)
+          working_new.sort(key=priority)
+
+          selected = []
+          seen_ips = set()
+          seen_configs = set()
+
+          def add(item):
+              host = item["host"]
+              config = item["config"]
+              if host in seen_ips or config in seen_configs:
+                  return False
+              selected.append(item)
+              seen_ips.add(host)
+              seen_configs.add(config)
+              return True
+
+          for item in working_old:
+              add(item)
+
+          # No cap for new Trojan TCP servers. Old working entries are already
+          # retained first; duplicate IPs are intentionally rejected.
+          trojan_tcp_new = [
+              x for x in working_new
+              if x["protocol"] == "trojan" and x["transport"] == "tcp"
+          ]
+          for item in trojan_tcp_new:
+              add(item)
+
+          for transport in TRANSPORTS:
+              if transport == "tcp":
+                  # Trojan TCP has no 30-server cap. Other TCP protocols fill
+                  # the remaining TCP capacity only up to the normal target.
+                  tcp_others = [
+                      x for x in working_new
+                      if x["transport"] == "tcp"
+                      and not (x["protocol"] == "trojan")
+                  ]
+                  already_tcp = sum(1 for x in selected if x["transport"] == "tcp")
+                  for item in tcp_others:
+                      if already_tcp >= TARGET_PER_TRANSPORT:
+                          break
+                      if add(item):
+                          already_tcp += 1
+                  continue
+
+              pool = [x for x in working_new if x["transport"] == transport]
+              already = sum(1 for x in selected if x["transport"] == transport)
+              for item in pool:
+                  if already >= TARGET_PER_TRANSPORT:
+                      break
+                  if add(item):
+                      already += 1
+
+          # Final independent safety check: no repeated normalized host/IP.
+          ips = [x["host"] for x in selected]
+          if len(ips) != len(set(ips)):
+              raise SystemExit("Internal error: duplicate IP detected in final selection.")
+
+          # Preserve current services.json schema: name, config, countryCode.
           counters = {}
+          output = []
+          for item in selected:
+              country = item.get("countryCode","xx").lower()
+              counters[country] = counters.get(country,0)+1
+              country_name = COUNTRY_NAMES.get(country,country.upper())
+              output.append({
+                  "name":f"{country_name} {counters[country]}",
+                  "config":item["config"],
+                  "countryCode":country
+              })
 
-          for t in TRANSPORTS:
-              for item in selected[t]:
-                  country = item["countryCode"].lower()
-                  counters[country] = counters.get(country, 0) + 1
+          if not output:
+              raise SystemExit("No verified working servers found. Existing services.json left unchanged.")
 
-                  country_name = COUNTRY_NAMES.get(country, country.upper())
-
-                  result.append({
-                      "name": f"{country_name} {counters[country]}",
-                      "config": item["config"],
-                      "countryCode": country,
-                  })
-
-          print("Final distribution:")
-          print(json.dumps({t: len(selected[t]) for t in TRANSPORTS}, indent=2))
-          print(f"Total working servers: {len(result)}")
-
-          for t in TRANSPORTS:
-              if len(selected[t]) < TARGET_PER_TRANSPORT:
-                  print(
-                      f"WARNING: only {len(selected[t])}/{TARGET_PER_TRANSPORT} "
-                      f"working {t} servers found."
-                  )
-
-          # Never overwrite a good services.json with an empty one.
-          if not result:
-              raise SystemExit("No working servers found. services.json left unchanged.")
-
-          with open(OUTPUT, "w", encoding="utf-8") as f:
-              json.dump(result, f, ensure_ascii=False, indent=2)
+          # Write atomically so a failed write cannot truncate the old list.
+          tmp = OUTPUT + ".tmp"
+          with open(tmp,"w",encoding="utf-8") as f:
+              json.dump(output,f,ensure_ascii=False,indent=2)
               f.write("\n")
+          os.replace(tmp,OUTPUT)
 
-          print(f"Created {OUTPUT} with {len(result)} verified working servers.")
+          print(f"Old verified entries retained: {sum(1 for x in selected if x.get('is_old'))}")
+          print(f"New verified entries added: {sum(1 for x in selected if not x.get('is_old'))}")
+          print(f"Final verified unique-IP servers: {len(output)}")
+          print("Final transport distribution:")
+          for transport in TRANSPORTS:
+              count = sum(1 for x in selected if x["transport"] == transport)
+              print(f"  {transport}: {count}")
           PY
 
-      - name: Show generated JSON
+      - name: Validate final services.json
         if: steps.interval.outputs.should_run == 'true'
+        shell: bash
         run: |
-          echo "================ services.json ================"
-          cat services.json
-          echo "================================================"
+          set -euo pipefail
+          python - <<'PY'
+          import ipaddress, json, re
+          from urllib.parse import urlsplit
+
+          with open("services.json",encoding="utf-8") as f:
+              data = json.load(f)
+
+          if not isinstance(data,list) or not data:
+              raise SystemExit("services.json must be a non-empty JSON array.")
+
+          ips = set()
+          configs = set()
+          for index,item in enumerate(data):
+              if not isinstance(item,dict) or not item.get("config"):
+                  raise SystemExit(f"Invalid entry at index {index}.")
+              config = item["config"]
+              if config in configs:
+                  raise SystemExit(f"Duplicate config at index {index}.")
+              configs.add(config)
+
+              scheme = config.split("://",1)[0].lower()
+              if scheme == "ss":
+                  body = config[5:].split("#",1)[0].split("?",1)[0]
+                  if "@" in body:
+                      hostport = body.rsplit("@",1)[1]
+                  else:
+                      import base64
+                      encoded = body.replace("-", "+").replace("_", "/")
+                      encoded += "=" * (-len(encoded) % 4)
+                      try:
+                          decoded = base64.b64decode(encoded).decode("utf-8", errors="ignore")
+                          hostport = decoded.rsplit("@",1)[1] if "@" in decoded else None
+                      except Exception:
+                          hostport = None
+                  host = None
+                  if hostport:
+                      try:
+                          host = urlsplit("dummy://" + hostport).hostname
+                      except Exception:
+                          host = None
+              else:
+                  try:
+                      host = urlsplit(config).hostname
+                  except Exception:
+                      host = None
+
+              if not host:
+                  raise SystemExit(f"Could not determine server host for entry {index}.")
+              host = host.strip("[]").rstrip(".").lower()
+              try:
+                  normalized = str(ipaddress.ip_address(host))
+              except ValueError:
+                  # Hostnames are not IPs; use normalized hostname as uniqueness key.
+                  normalized = host
+              if normalized in ips:
+                  raise SystemExit(f"Duplicate server host/IP detected: {normalized}")
+              ips.add(normalized)
+
+          print(f"Validated {len(data)} entries: non-empty JSON, unique configs and unique hosts/IPs.")
+          PY
 
       - name: Record successful update time
         if: steps.interval.outputs.should_run == 'true'
         shell: bash
         run: |
+          set -euo pipefail
+          mkdir -p .github
           date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/server-update-last-success.txt
 
       - name: Commit changes
         if: steps.interval.outputs.should_run == 'true'
+        shell: bash
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           git add services.json .github/server-update-last-success.txt
-
           if git diff --cached --quiet; then
             echo "No changes detected."
             exit 0
           fi
-
           git commit -m "Update mixed VPN servers"
 
       - name: Rebase and push
         if: steps.interval.outputs.should_run == 'true'
         shell: bash
         run: |
-          set -e
-
+          set -euo pipefail
           for i in {1..5}; do
-
             echo "Push attempt $i..."
-
             git fetch origin main
-
             if git rebase origin/main; then
-
               if git push origin HEAD:main; then
-                echo "Push successful."
+                echo "Push successful. The 48-hour timestamp is now committed remotely."
                 exit 0
               fi
-
             else
               git rebase --abort || true
             fi
-
             echo "Push failed. Retrying..."
             sleep 5
-
           done
-
           echo "Failed to push after 5 attempts."
-
           exit 1
