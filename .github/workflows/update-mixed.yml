@@ -641,8 +641,31 @@ jobs:
               seen_configs.add(config)
               return True
 
+          # Apply limits only to:
+          # - Shadowsocks: maximum 30 working servers across all transports.
+          # - VLESS over TCP: maximum 30 working servers.
+          # All other protocols/transports remain unlimited.
+          shadowsocks_count = 0
+          vless_tcp_count = 0
+
           for item in all_working:
-              add(item)
+              protocol = item["protocol"]
+              transport = item["transport"]
+
+              if protocol == "ss" and shadowsocks_count >= 30:
+                  continue
+
+              if protocol == "vless" and transport == "tcp" and vless_tcp_count >= 30:
+                  continue
+
+              if add(item):
+                  if protocol == "ss":
+                      shadowsocks_count += 1
+                  elif protocol == "vless" and transport == "tcp":
+                      vless_tcp_count += 1
+
+          print(f"Selected Shadowsocks servers: {shadowsocks_count}/30")
+          print(f"Selected VLESS TCP servers: {vless_tcp_count}/30")
 
           # Final independent safety check: no repeated normalized host.
           hosts = [x["host"] for x in selected]
