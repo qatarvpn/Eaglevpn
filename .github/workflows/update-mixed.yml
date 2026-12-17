@@ -83,7 +83,7 @@ jobs:
             -o /tmp/files.json
 
           python - <<'PY'
-          import json, os, urllib.request
+          import json, urllib.request
 
           with open("/tmp/files.json", encoding="utf-8") as f:
               files = json.load(f)
@@ -121,9 +121,6 @@ jobs:
             /usr/local/bin/sing-box
           sing-box version
 
-      # Old entries are added to the candidate pool first and are tested again.
-      # New subscription candidates are sampled per transport. No SNI rewriting
-      # or other modification is performed on any URI.
       - name: Collect old and new candidates
         if: steps.interval.outputs.should_run == 'true'
         shell: bash
@@ -135,7 +132,6 @@ jobs:
 
           SOURCE_DIR = "/tmp/vpn_sources"
           OUTPUT = "/tmp/candidates.json"
-          MAX_NEW_PER_TRANSPORT = 250
 
           TRANSPORTS = ("tcp", "ws", "grpc", "http", "httpupgrade", "quic")
           ALIASES = {
@@ -242,7 +238,7 @@ jobs:
           candidates = []
           seen_configs = set()
 
-          # Load old list first so its working entries receive priority later.
+          # Load old entries first; they will be tested again.
           if os.path.exists("services.json"):
               try:
                   with open("services.json", encoding="utf-8") as f:
@@ -278,23 +274,12 @@ jobs:
                   seen_configs.add(item["config"])
                   pools[item["transport"]].append(item)
 
+          # Queue every new candidate. No per-transport or per-protocol sampling cap.
           for transport in TRANSPORTS:
               items = pools[transport]
               random.shuffle(items)
-
-              # Trojan over plain TCP is intentionally uncapped: every new
-              # Trojan TCP candidate is tested. Other transports are sampled.
-              if transport == "tcp":
-                  trojan_tcp = [x for x in items
-                                if x["protocol"] == "trojan"]
-                  other_tcp = [x for x in items
-                               if x["protocol"] != "trojan"]
-                  chosen = trojan_tcp + other_tcp[:MAX_NEW_PER_TRANSPORT]
-              else:
-                  chosen = items[:MAX_NEW_PER_TRANSPORT]
-
-              candidates.extend(chosen)
-              print(f"{transport:12s}: {len(items)} new available; {len(chosen)} queued.")
+              candidates.extend(items)
+              print(f"{transport:12s}: {len(items)} new queued.")
 
           with open(OUTPUT, "w", encoding="utf-8") as f:
               json.dump(candidates, f, ensure_ascii=False)
@@ -318,7 +303,6 @@ jobs:
           SING_BOX = "/usr/local/bin/sing-box"
 
           TRANSPORTS = ("tcp", "ws", "grpc", "http", "httpupgrade", "quic")
-          TARGET_PER_TRANSPORT = 30
           WORKERS = 40
           TEST_ATTEMPTS = 3
           RETRY_PAUSE = 3
@@ -526,7 +510,8 @@ jobs:
           started = time.time()
 
           def test_once(idx, item, attempt):
-              port = BASE_PORT + idx
+              # Use a deterministic port for each candidate index.
+              port = BASE_PORT + (idx % 40000)
               try:
                   outbound = BUILDERS[item["protocol"]](item["config"])
               except Exception as e:
@@ -633,72 +618,36 @@ jobs:
           for p,h,r,e in failures:
               print(f"FAILED {p} {h}: {r} {e}")
 
-          # Selection policy:
-          # 1) Keep verified old entries first.
-          # 2) Add every verified Trojan-over-TCP candidate (not capped at 30).
-          # 3) Fill up to 30 for each other transport.
-          # A normalized server IP can appear only once across the entire output.
+          # Keep every verified old and new candidate.
+          # No per-protocol or per-transport server limit.
+          # Duplicate normalized hosts are rejected across the whole output.
           def priority(item):
               return (item["latency"],item["host"],item["config"])
 
-          working_old.sort(key=priority)
-          working_new.sort(key=priority)
+          all_working = working_old + working_new
+          all_working.sort(key=priority)
 
           selected = []
-          seen_ips = set()
+          seen_hosts = set()
           seen_configs = set()
 
           def add(item):
               host = item["host"]
               config = item["config"]
-              if host in seen_ips or config in seen_configs:
+              if host in seen_hosts or config in seen_configs:
                   return False
               selected.append(item)
-              seen_ips.add(host)
+              seen_hosts.add(host)
               seen_configs.add(config)
               return True
 
-          for item in working_old:
+          for item in all_working:
               add(item)
 
-          # No cap for new Trojan TCP servers. Old working entries are already
-          # retained first; duplicate IPs are intentionally rejected.
-          trojan_tcp_new = [
-              x for x in working_new
-              if x["protocol"] == "trojan" and x["transport"] == "tcp"
-          ]
-          for item in trojan_tcp_new:
-              add(item)
-
-          for transport in TRANSPORTS:
-              if transport == "tcp":
-                  # Trojan TCP has no 30-server cap. Other TCP protocols fill
-                  # the remaining TCP capacity only up to the normal target.
-                  tcp_others = [
-                      x for x in working_new
-                      if x["transport"] == "tcp"
-                      and not (x["protocol"] == "trojan")
-                  ]
-                  already_tcp = sum(1 for x in selected if x["transport"] == "tcp")
-                  for item in tcp_others:
-                      if already_tcp >= TARGET_PER_TRANSPORT:
-                          break
-                      if add(item):
-                          already_tcp += 1
-                  continue
-
-              pool = [x for x in working_new if x["transport"] == transport]
-              already = sum(1 for x in selected if x["transport"] == transport)
-              for item in pool:
-                  if already >= TARGET_PER_TRANSPORT:
-                      break
-                  if add(item):
-                      already += 1
-
-          # Final independent safety check: no repeated normalized host/IP.
-          ips = [x["host"] for x in selected]
-          if len(ips) != len(set(ips)):
-              raise SystemExit("Internal error: duplicate IP detected in final selection.")
+          # Final independent safety check: no repeated normalized host.
+          hosts = [x["host"] for x in selected]
+          if len(hosts) != len(set(hosts)):
+              raise SystemExit("Internal error: duplicate host detected in final selection.")
 
           # Preserve current services.json schema: name, config, countryCode.
           counters = {}
@@ -723,9 +672,13 @@ jobs:
               f.write("\n")
           os.replace(tmp,OUTPUT)
 
-          print(f"Old verified entries retained: {sum(1 for x in selected if x.get('is_old'))}")
-          print(f"New verified entries added: {sum(1 for x in selected if not x.get('is_old'))}")
-          print(f"Final verified unique-IP servers: {len(output)}")
+          print(f"Old verified entries retained: {len(working_old)}")
+          print(f"New verified entries added: {len(working_new)}")
+          print(f"Final verified unique-host servers: {len(output)}")
+          print("Final protocol distribution:")
+          for protocol in ("vless", "trojan", "ss", "hysteria2"):
+              count = sum(1 for x in selected if x["protocol"] == protocol)
+              print(f"  {protocol}: {count}")
           print("Final transport distribution:")
           for transport in TRANSPORTS:
               count = sum(1 for x in selected if x["transport"] == transport)
@@ -738,7 +691,7 @@ jobs:
         run: |
           set -euo pipefail
           python - <<'PY'
-          import ipaddress, json, re
+          import ipaddress, json
           from urllib.parse import urlsplit
 
           with open("services.json",encoding="utf-8") as f:
@@ -747,7 +700,7 @@ jobs:
           if not isinstance(data,list) or not data:
               raise SystemExit("services.json must be a non-empty JSON array.")
 
-          ips = set()
+          hosts = set()
           configs = set()
           for index,item in enumerate(data):
               if not isinstance(item,dict) or not item.get("config"):
@@ -789,13 +742,13 @@ jobs:
               try:
                   normalized = str(ipaddress.ip_address(host))
               except ValueError:
-                  # Hostnames are not IPs; use normalized hostname as uniqueness key.
                   normalized = host
-              if normalized in ips:
-                  raise SystemExit(f"Duplicate server host/IP detected: {normalized}")
-              ips.add(normalized)
 
-          print(f"Validated {len(data)} entries: non-empty JSON, unique configs and unique hosts/IPs.")
+              if normalized in hosts:
+                  raise SystemExit(f"Duplicate server host/IP detected: {normalized}")
+              hosts.add(normalized)
+
+          print(f"Validated {len(data)} entries: non-empty JSON, unique configs and unique hosts.")
           PY
 
       - name: Record successful update time
