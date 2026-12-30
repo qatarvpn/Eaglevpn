@@ -59,6 +59,12 @@
     "config": "ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@38.68.135.114:19999#shadowsocks-2200069459",
     "countryCode": "us"
   },
+  
+  {
+    "name": "Algeria 1",
+    "config": "vless://46eb36a9-1ac0-4127-9c62-671c55e6f3da@15.204.73.189:80/?type=tcp&encryption=none&flow=&sni=journalofbigdata.springeropen.com&fp=chrome&security=reality&pbk=eNKogugQcLeYNThGzdlaD07Gc1aYyxnOUBRCAy6kaxs&sid=badc3dc14ab0#vless-2216074782",
+    "countryCode": "dz"
+  },
   {
     "name": "United States 13",
     "config": "vless://652c1a22-1b2a-42f0-8b01-16de5ca99da3@173.232.182.52:52014?flow=xtls-rprx-vision&pbk=JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s&security=reality&sid=d4b7e8c1a9f2b3e5&sni=cloudflare.com&type=tcp#vless-2183387183",
