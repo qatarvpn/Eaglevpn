@@ -21,7 +21,7 @@
   },
   {
     "name": "Algeria 1",
-    "config": "vmess://eyJhZGQiOiIxNjguMTM4LjQzLjc1IiwiYWlkIjoiMCIsImFscG4iOiIiLCJmcCI6IiIsImhvc3QiOiJHRVQiLCJpZCI6IjExYzM2MjdmLTMxZTgtNDY5NS1kZmJkLTM0MDc2ZTJmMWY1ZCIsIm5ldCI6IndzIiwicGF0aCI6Ii9jY3R2MTMubTN1OCIsInBvcnQiOiI4MCIsInBzIjoiSmFwYW4iLCJzY3kiOiJhdXRvIiwic25pIjoiIiwidGxzIjoiIiwidHlwZSI6Ii0tLSIsInYiOiIyIn0=",
+    "config": "vless://46eb36a9-1ac0-4127-9c62-671c55e6f3da@15.204.73.189:80?fp=chrome&path=%2F&pbk=eNKogugQcLeYNThGzdlaD07Gc1aYyxnOUBRCAy6kaxs&security=reality&sid=badc3dc14ab0&sni=journalofbigdata.springeropen.com&type=tcp#vless-2216074782",
     "countryCode": "dz"
   },
   {
